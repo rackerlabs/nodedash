@@ -20,8 +20,10 @@ import {
   type CapabilityReport,
   type IronicNode,
 } from '@nodedash/shared';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import type { Config } from './config.ts';
-import { fromUpstream } from './errors.ts';
+import { fromUpstream, HttpError } from './errors.ts';
 import { redactSecrets } from './redact.ts';
 
 /** How long to trust a cached microversion negotiation. */
@@ -42,6 +44,39 @@ export interface IronicTarget {
 
 type RequestInit = { method?: string; body?: unknown; query?: Record<string, string | number | undefined> };
 
+async function fetchText(url: URL, init: globalThis.RequestInit) {
+  const response = await fetch(url, init);
+  return { status: response.status, text: await response.text() };
+}
+
+/**
+ * Socket idle limit for GET-with-body calls, which fetch's own timeouts do not cover.
+ * Longer than Ironic's usual 60 s conductor RPC timeout, so Ironic's own error reaches the user first.
+ */
+const GET_WITH_BODY_TIMEOUT_MS = 90_000;
+
+function getWithBody(url: URL, headers: Record<string, string>, payload: string, timeout: number) {
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+    const request = send(
+      url,
+      { method: 'GET', headers: { ...headers, 'Content-Length': Buffer.byteLength(payload) }, timeout },
+      (response) => {
+        response.setEncoding('utf8');
+        let text = '';
+        response.on('data', (chunk: string) => (text += chunk));
+        response.on('end', () => resolve({ status: response.statusCode ?? 502, text }));
+        response.on('error', reject);
+      },
+    );
+    request.on('timeout', () =>
+      request.destroy(new HttpError(504, 'upstream_error', 'Ironic did not respond in time.')),
+    );
+    request.on('error', reject);
+    request.end(payload);
+  });
+}
+
 export class IronicClient {
   /**
    * Keyed by endpoint, because each region can run a different Ironic release.
@@ -49,9 +84,11 @@ export class IronicClient {
    */
   private readonly versionCache = new Map<string, { report: CapabilityReport; fetchedAt: number }>();
   private readonly config: Config;
+  private readonly getWithBodyTimeoutMs: number;
 
-  constructor(config: Config) {
+  constructor(config: Config, options: { getWithBodyTimeoutMs?: number } = {}) {
     this.config = config;
+    this.getWithBodyTimeoutMs = options.getWithBodyTimeoutMs ?? GET_WITH_BODY_TIMEOUT_MS;
   }
 
   /**
@@ -89,20 +126,20 @@ export class IronicClient {
     };
     if (init.body !== undefined) headers['Content-Type'] = 'application/json';
 
-    const response = await fetch(url, {
-      method: init.method ?? 'GET',
-      headers,
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    });
-
-    const text = await response.text();
+    const method = init.method ?? 'GET';
+    const payload = init.body === undefined ? undefined : JSON.stringify(init.body);
+    // Fetch forbids GET bodies, but Ironic vendor passthru requires JSON arguments.
+    const { status, text } =
+      method === 'GET' && payload !== undefined
+        ? await getWithBody(url, headers, payload, this.getWithBodyTimeoutMs)
+        : await fetchText(url, { method, headers, body: payload });
     let body: unknown = null;
     try {
       body = text ? JSON.parse(text) : null;
     } catch {
       body = text;
     }
-    return { status: response.status, body, text };
+    return { status, body, text };
   }
 
   /** Request that throws our HttpError on any non-2xx, with the upstream message. */

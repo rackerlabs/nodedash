@@ -125,6 +125,9 @@ function safeJson(text: string): unknown {
 export function isUnauthenticated(error: unknown): boolean {
   return error instanceof ApiRequestError && error.code === 'unauthenticated';
 }
+export function isForbidden(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.code === 'forbidden';
+}
 export function isNotFound(error: unknown): boolean {
   return error instanceof ApiRequestError && error.code === 'not_found';
 }

@@ -14,73 +14,132 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  isSupportAssistActive,
+  SUPPORT_ASSIST_DRIVER,
   supportsSupportAssist,
-  type SupportAssistCollection,
-  type SupportAssistStartRequest,
+  supportsSupportAssistEulaAcceptance,
 } from '@nodedash/shared';
+import { isForbidden } from '@/lib/api/client';
 import { api } from '@/lib/api/endpoints';
 import { qk } from '@/lib/api/keys';
 import { useRegion } from '@/lib/paths';
 
-/**
- * A collection runs for around half an hour, so polling is deliberately unhurried:
- * often enough that progress visibly moves, rare enough that thirty minutes of it
- * is not thousands of requests.
- */
-const ACTIVE_POLL_MS = 10_000;
-
-/**
- * Whether this node's driver offers the SupportAssist passthru at all. Driven by
- * the node's own vendor passthru methods rather than the API microversion, because
- * that is what actually decides it.
- */
-export function useSupportAssistSupported(uuid: string, options: { enabled?: boolean } = {}) {
+export function useSupportAssistSupported(
+  uuid: string,
+  driver: string | null | undefined,
+  options: { enabled?: boolean } = {},
+) {
   const region = useRegion();
   const query = useQuery({
     queryKey: qk.vendorPassthru(region, uuid),
     queryFn: () => api.vendorPassthruMethods(region, uuid),
-    // Held back until the node has resolved: asking before a project is selected
-    // would fail, and this query does not retry.
-    enabled: options.enabled ?? true,
-    // Driver capabilities do not change under us; no need to re-ask.
+    // Other drivers never pass the shared rule, so skip the method discovery call.
+    enabled: driver === SUPPORT_ASSIST_DRIVER && (options.enabled ?? true),
     staleTime: 30 * 60_000,
     retry: false,
   });
   return {
-    supported: supportsSupportAssist(query.data),
-    isPending: query.isPending,
+    ...query,
+    supported: supportsSupportAssist(driver, query.data),
+    // Discovery needs the same Ironic permission as SupportAssist itself, so a 403 here means no access.
+    forbidden: driver === SUPPORT_ASSIST_DRIVER && isForbidden(query.error),
+    canAcceptEula: supportsSupportAssistEulaAcceptance(driver, query.data),
   };
 }
 
-export function useSupportAssist(uuid: string, options: { enabled: boolean }) {
-  const region = useRegion();
-  const client = useQueryClient();
+const ARCHIVE_POLL_MS = 10_000;
+const hasNewArchive = (archives: readonly { name: string }[] | undefined, before: Set<string>) =>
+  (archives ?? []).some((archive) => !before.has(archive.name));
+/** How long to wait for the share to list a finished job's archive. */
+const ARCHIVE_WAIT_MS = 5 * 60_000;
 
-  const query = useQuery({
-    queryKey: qk.supportAssist(region, uuid),
-    queryFn: () => api.supportAssist(region, uuid),
+export function useSupportAssist(uuid: string, options: { enabled: boolean; taskMonitor: string }) {
+  const region = useRegion();
+  const queryClient = useQueryClient();
+  const key = qk.supportAssist(region, uuid);
+  const eula = useQuery({
+    queryKey: [...key, 'eula'],
+    queryFn: () => api.supportAssistEula(region, uuid),
     enabled: options.enabled,
-    refetchInterval: (result) =>
-      (result.state.data?.collections ?? []).some((collection) => isSupportAssistActive(collection.state))
-        ? ACTIVE_POLL_MS
+    retry: false,
+  });
+  // The upload can land after the iDRAC job completes, so keep listing until a new archive shows up.
+  const [archiveWait, setArchiveWait] = useState<{ before: Set<string>; expired: boolean } | null>(null);
+  const archives = useQuery({
+    queryKey: [...key, 'archives'],
+    queryFn: () => api.supportAssistArchives(region, uuid),
+    enabled: options.enabled,
+    retry: false,
+    refetchInterval: (query) =>
+      archiveWait &&
+      !archiveWait.expired &&
+      !query.state.error &&
+      !hasNewArchive(query.state.data, archiveWait.before)
+        ? ARCHIVE_POLL_MS
         : false,
-    // Progress should keep advancing while the operator works in another tab.
+  });
+  const job = useQuery({
+    queryKey: [...key, 'job', options.taskMonitor],
+    queryFn: () => api.supportAssistJob(region, uuid, options.taskMonitor),
+    enabled: options.enabled && !!options.taskMonitor,
+    retry: false,
+    refetchInterval: (query) => (query.state.data?.is_processing && !query.state.error ? 10_000 : false),
     refetchIntervalInBackground: true,
   });
-
+  const completed = !job.data?.is_processing && (job.data?.task_state ?? job.data?.job_state) === 'Completed';
+  // Capture the first archive list for each tracked job, including jobs that already finished.
+  const beforeJob = useRef<{ region: string; uuid: string; taskMonitor: string; names: Set<string> } | null>(
+    null,
+  );
+  const matchesJob =
+    beforeJob.current?.region === region &&
+    beforeJob.current.uuid === uuid &&
+    beforeJob.current.taskMonitor === options.taskMonitor;
+  if (options.taskMonitor && archives.data && !matchesJob) {
+    beforeJob.current = {
+      region,
+      uuid,
+      taskMonitor: options.taskMonitor,
+      names: new Set(archives.data.map((archive) => archive.name)),
+    };
+  } else if (!matchesJob) {
+    beforeJob.current = null;
+  }
+  const before = beforeJob.current?.names;
+  useEffect(() => {
+    if (!options.enabled || !options.taskMonitor || !completed) return;
+    void queryClient.invalidateQueries({ queryKey: [...qk.supportAssist(region, uuid), 'archives'] });
+    if (!before) return;
+    setArchiveWait({ before, expired: false });
+    const timer = setTimeout(
+      () => setArchiveWait((wait) => wait && { ...wait, expired: true }),
+      ARCHIVE_WAIT_MS,
+    );
+    return () => {
+      clearTimeout(timer);
+      setArchiveWait(null);
+    };
+  }, [queryClient, region, uuid, options.enabled, options.taskMonitor, completed, before]);
   const start = useMutation({
-    mutationFn: (request: SupportAssistStartRequest) => api.startSupportAssist(region, uuid, request),
-    onSuccess: () => void client.invalidateQueries({ queryKey: qk.supportAssist(region, uuid) }),
+    mutationFn: () => api.startSupportAssist(region, uuid),
+    onSettled: () => {
+      if (eula.data?.auto_accept && !eula.data.accepted) {
+        void queryClient.invalidateQueries({ queryKey: [...key, 'eula'] });
+      }
+    },
   });
-
-  return { query, start };
-}
-
-export function activeCollection(
-  collections: readonly SupportAssistCollection[] | undefined,
-): SupportAssistCollection | null {
-  return collections?.find((collection) => isSupportAssistActive(collection.state)) ?? null;
+  const acceptEula = useMutation({
+    mutationFn: () => api.acceptSupportAssistEula(region, uuid),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: [...key, 'eula'] }),
+  });
+  const archiveStatus = !archiveWait
+    ? null
+    : hasNewArchive(archives.data, archiveWait.before)
+      ? ('listed' as const)
+      : archiveWait.expired || archives.isError
+        ? null
+        : ('waiting' as const);
+  return { eula, acceptEula, job, start, archives, archiveStatus };
 }
