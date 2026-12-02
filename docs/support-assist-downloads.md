@@ -15,9 +15,9 @@ project-scoped token. That endpoint enforces `baremetal:node:vendor_passthru`. N
 role or ownership rules. Node visibility alone does not grant download access.
 
 The BFF lists only the selected Ironic node's `<node_uuid>/` directory beneath the configured archive
-URL. Configure Ironic's `[drac]support_assist_share_url` with a trailing `/{node_uuid}/`, for example
-`http://192.0.2.10/supportassist/{node_uuid}/`. Neither collection nor archive access requires inspection
-data. Store archives in the node's UUID directory; a missing node directory shows an empty list.
+URL (see [storage requirements](#storage-requirements)), for example with Ironic's
+`[drac]support_assist_share_url` set to `http://192.0.2.10/supportassist/{node_uuid}/`. Neither
+collection nor archive access requires inspection data. A missing node directory shows an empty list.
 A re-enrolled node has a new UUID and a separate archive directory.
 Downloads use that same UUID directory and accept only filenames matching
 `TSR<14 digits>_<service tag>.zip`. iDRAC keeps its original filename; the service tag is not used to
@@ -25,37 +25,65 @@ identify the node or authorize access. This format was verified on iDRAC 9. Othe
 filename formats are not listed. Archives are not mapped to jobs: Ironic returns a task monitor but no
 archive filename. **Modified** is the stored file's modification time, not a verified collection time.
 
-## Deployment setup
+## Storage requirements
 
-NodeDash uses one reader credential for every region and derives each region's storage URL from a
-template, so adding a region needs no NodeDash change.
+NodeDash reads archives from any HTTPS server that meets this contract. It does not write, move or
+delete them.
 
-1. In each regional CDN namespace, provision a Secret named `supportassist-download-auth` with a key
-   `htpasswd`. Its value is an NGINX-compatible password-file entry for the shared NodeDash reader.
-   Keep the original reader password in the secret manager for the BFF; do not commit either value.
-2. Enable the CDN's protected read location using its existing SupportAssist volume:
+- **Layout.** One directory per node, named by the Ironic node UUID, beneath the configured URL:
+  `<base>/<node_uuid>/<filename>`. Ironic's `[drac]support_assist_share_url` must end in `/{node_uuid}/`
+  so the iDRAC uploads there.
+- **Listing.** `GET <base>/<node_uuid>/` returns a JSON array of `{"name", "type", "mtime", "size"}`
+  entries, with `type` `"file"` for archives and `mtime` an HTTP date. This is NGINX's
+  `autoindex on; autoindex_format json;` output; other servers must produce the same shape. A missing
+  directory returns 404.
+- **Reads.** `GET <base>/<node_uuid>/<filename>` returns the file with status 200. NodeDash asks for an
+  uncompressed response and passes `Content-Length` through.
+- **Authentication.** HTTP Basic, one read-only credential for every region. Anonymous reads must fail.
+  The credential needs list and read access only.
+- **Transport.** HTTPS with a certificate the BFF trusts. NodeDash follows no redirects and treats any
+  status other than 200 or 404 as unavailable storage.
+
+## Trust model
+
+The UUID directory is the only thing tying an archive to a node, and NodeDash trusts that layout
+rather than enforcing it. Every iDRAC uploads to the same share, typically with the same write
+credential, so a compromised or misconfigured BMC could place a file in another node's directory, and
+NodeDash would offer it to anyone allowed to download that node's archives. Keep the share's write
+credential out of reach of anyone who can change a BMC's settings, and treat archive contents as
+coming from the share, not as verified output of the node they are listed under.
+
+## Example deployment
+
+This is one way to meet the requirements on Kubernetes: an NGINX-based CDN in each region serving the
+SupportAssist share, with NodeDash reading it through a protected location. Adjust names to your own
+charts and secret manager.
+
+1. In each regional CDN namespace, provision a Secret holding an NGINX-compatible password-file entry
+   for the shared NodeDash reader, for example `supportassist-download-auth` with a key `htpasswd`.
+   Keep the original reader password in your secret manager for the BFF; do not commit either value.
+2. Enable a protected, read-only location for the share on the CDN, serving JSON autoindex. In the
+   example CDN chart this is:
 
    ```yaml
    supportassist:
      enabled: true
    ```
 
-   Deploy the CDN chart. The HTTPS CDN hostname must route `/supportassist-archives/`
-   to its normal firmware listener (Service port 80). The internal PUT listener remains separate.
-   If firmware is also exposed through an internal HTTP gateway, add an archive-specific HTTPS
-   redirect there; archive reads must not reach Basic authentication over that HTTP route.
-   Anonymous HTTPS reads must return 401. The reader permits listing and file reads, not writes or deletion.
-3. In the NodeDash namespace, provision a Secret named `nodedash-supportassist` with three keys:
+   The HTTPS hostname must route the archive path, for example `/supportassist-archives/`, to that
+   location. Keep the upload (PUT) listener separate. If the same content is also reachable over plain
+   HTTP, redirect the archive path to HTTPS there, so Basic authentication never crosses plain HTTP.
+   Anonymous HTTPS reads must return 401.
+3. In the NodeDash namespace, provision a Secret, for example `nodedash-supportassist`, with three keys:
    - `SUPPORT_ASSIST_ARCHIVE_URL`: an HTTPS URL containing `{region}`, for example
      `https://cdn.{region}.example.com/supportassist-archives/`. NodeDash replaces `{region}` with the
-     Keystone region name, so every region's CDN hostname must follow the same pattern.
+     Keystone region name, so every region's storage URL must follow the same pattern.
    - `SUPPORT_ASSIST_ARCHIVE_USERNAME` and `SUPPORT_ASSIST_ARCHIVE_PASSWORD`: the shared reader. They
-     must match the CDN password-file entry. The username may not contain `:`.
+     must match the password-file entry. The username may not contain `:`.
 
-   The certificate must be trusted by the BFF. NodeDash follows no redirects. Where `{region}` is in the
-   hostname, only region names made of letters, digits and `-` work; other regions report why archive
-   access is unavailable. Where it is in the path, the region name is percent-encoded. Only regions in
-   the user's Keystone catalog are reached.
+   Where `{region}` is in the hostname, only region names made of letters, digits and `-` work; other
+   regions report why archive access is unavailable. Where it is in the path, the region name is
+   percent-encoded. Only regions in the user's Keystone catalog are reached.
 4. Use the NodeDash chart's `extraEnv` setting to inject the Secret into the BFF:
 
    ```yaml
@@ -68,10 +96,11 @@ template, so adding a region needs no NodeDash change.
        valueFrom: { secretKeyRef: { name: nodedash-supportassist, key: SUPPORT_ASSIST_ARCHIVE_PASSWORD } }
    ```
 
-   Deploy the CDN and verify authentication before rolling out NodeDash. Without a URL, archive access
-   reports that downloads are not configured. A CDN HTTP 404 shows an empty list; DNS, TLS,
-   authentication and other storage failures show an error. Collection and polling continue independently.
-   After changing the URL or reader credentials, restart NodeDash so it reads the new values.
+   Deploy the storage side and verify authentication before rolling out NodeDash. Without a URL, archive
+   access reports that downloads are not configured. A storage 404 shows an empty list; DNS, TLS,
+   authentication and other storage failures show an error. Collection and polling continue
+   independently. After changing the URL or reader credentials, restart NodeDash so it reads the new
+   values.
 
 ## Verification
 
@@ -90,7 +119,7 @@ template, so adding a region needs no NodeDash change.
   `failed` on storage errors or interrupted transfers. Success does not prove the browser saved the ZIP.
 
 Only directory metadata is collected in BFF memory. ZIP bytes stream with backpressure, and disconnects
-close the upstream stream. Neither path is cached. Files remain on the dedicated PVC. Manage retention,
+close the upstream connection. Neither path is cached. Files stay in storage. Manage retention,
 archiving, deletion and submission to Dell separately.
 
 Mock mode supports archive metadata and mocked fetch responses. MSW skips native download navigation;

@@ -670,7 +670,7 @@ test.describe('SupportAssist', () => {
     await openNodeMatching(page, uuid);
     await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
     await expect(page.getByText('You don’t have SupportAssist access on this node')).toBeVisible();
-    await expect(page.getByText(/usually the admin role in the project that owns the node/)).toBeVisible();
+    await expect(page.getByText(/default policy grants it only to system administrators/)).toBeVisible();
     await expect(page.getByRole('button', { name: 'Collect bundle' })).toHaveCount(0);
   });
   test('shows unconfigured archives as information while collection remains available', async ({ page }) => {
@@ -703,6 +703,104 @@ test.describe('SupportAssist', () => {
     await expect(page.getByText('Could not list archives')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Refresh archives' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Collect bundle' })).toBeEnabled();
+  });
+
+  test('does not wait for a new archive when resuming a job that has already finished', async ({ page }) => {
+    await signIn(page);
+    await chooseProject(page);
+    const uuid = await idracNodeUuid(page);
+    const taskMonitor = '/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_123';
+    await page.evaluate((taskMonitor) => {
+      const original = window.fetch;
+      window.fetch = (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.endsWith('/support-assist/job')) {
+          return Promise.resolve(
+            Response.json({
+              task_monitor: taskMonitor,
+              is_processing: false,
+              task_state: 'Completed',
+              task_status: 'OK',
+              percent_complete: 100,
+              job_state: 'Completed',
+              messages: [],
+            }),
+          );
+        }
+        if (url.endsWith('/support-assist/archives')) {
+          return Promise.resolve(
+            Response.json([
+              { name: 'TSR20260102120000_ABC1234.zip', modified: '2026-01-02T12:00:00.000Z', size: 22 },
+            ]),
+          );
+        }
+        return original(input, init);
+      };
+    }, taskMonitor);
+    await openNodeMatching(page, uuid);
+    await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Resume a job' }).fill(taskMonitor);
+    await page.getByRole('button', { name: 'Poll job', exact: true }).click();
+    // Its archive may be the one already listed, so there is no baseline to tell a new one apart.
+    await expect(
+      page.getByText('Collection job completed. Refresh the archive list if the new archive is not shown.'),
+    ).toBeVisible();
+    await expect(page.getByText(/Checking every 10 seconds/)).toHaveCount(0);
+  });
+
+  test('re-checks access before downloading so an error is never saved as the ZIP', async ({ page }) => {
+    await signIn(page);
+    await chooseProject(page);
+    const uuid = await idracNodeUuid(page);
+    const name = 'TSR20260102120000_ABC1234.zip';
+    // 'listed' stubs one archive, 'gone' an empty list, 'backend' lets the mock backend answer.
+    await page.evaluate((name) => {
+      const state = window as unknown as { __archives: 'listed' | 'gone' | 'backend' };
+      state.__archives = 'listed';
+      const original = window.fetch;
+      window.fetch = (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.endsWith('/support-assist/archives') && state.__archives !== 'backend') {
+          return Promise.resolve(
+            Response.json(
+              state.__archives === 'listed' ? [{ name, modified: '2026-01-02T12:00:00.000Z', size: 22 }] : [],
+            ),
+          );
+        }
+        return original(input, init);
+      };
+    }, name);
+    const setArchives = (mode: 'listed' | 'gone' | 'backend') =>
+      page.evaluate((mode) => {
+        (window as unknown as { __archives: string }).__archives = mode;
+      }, mode);
+    let downloads = 0;
+    page.on('download', () => (downloads += 1));
+    await openNodeMatching(page, uuid);
+    await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
+    const link = page.getByRole('link', { name: 'Download', exact: true });
+
+    // A listed archive hands over to a native download. Neither MSW nor page.route sees that request
+    // (the mock has no BFF to serve it), so only its start is checked; the BFF tests cover the response.
+    const download = page.waitForEvent('download');
+    await link.click();
+    expect((await download).suggestedFilename()).toBe(name);
+    await (await download).cancel();
+
+    // An archive deleted since the list loaded says so instead of downloading a 404.
+    await setArchives('gone');
+    await link.click();
+    await expect(page.getByText('This archive is no longer available.')).toBeVisible();
+    await expect(page.getByText('No archives found for this node.')).toBeVisible();
+
+    // An expired session goes to sign-in instead of saving the 401 as a ZIP.
+    await setArchives('listed');
+    await page.getByRole('button', { name: 'Refresh archives' }).click();
+    await setArchives('backend');
+    await page.evaluate(() => window.__mockBackend!.logout());
+    await link.click();
+    await expect(page).toHaveURL(/\/login/);
+    expect(downloads).toBe(1);
   });
 
   test('auto-accepts on start and finds an archive after a job first reports completion', async ({

@@ -14,8 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { request as httpsRequest } from 'node:https';
-import type { IncomingMessage } from 'node:http';
 import { z } from 'zod';
 import { SUPPORT_ASSIST_ARCHIVE_NAME, type SupportAssistArchive } from '@nodedash/shared';
 import type { Config } from './config.ts';
@@ -48,45 +46,41 @@ export function archiveStoreFor(config: Config, region: string): ArchiveStore | 
   url.pathname = url.pathname.replaceAll(PLACEHOLDER, encodeURIComponent(region));
   return { ...store, url: url.href };
 }
-// Idle timeouts: the directory listing is small, downloads can stall longer on a slow link.
+// The listing is small, so it gets a short overall limit. A download relies on the dispatcher's idle
+// timeouts (undici's default is 300 s without data) because a large ZIP can take longer than any total.
 const LIST_TIMEOUT_MS = 15_000;
-const DOWNLOAD_TIMEOUT_MS = 300_000;
 const MAX_INDEX_BYTES = 5_000_000;
 
 const unavailable = () =>
   new HttpError(502, 'upstream_error', 'SupportAssist archive storage is unavailable.');
 
 /** No redirects or browser-provided URLs; storage credentials stay on this connection. */
-function fetchStore(store: ArchiveStore, path: string, timeout: number): Promise<IncomingMessage> {
-  return new Promise((resolve, reject) => {
-    const url = new URL(path, store.url.replace(/\/?$/, '/'));
-    const request = httpsRequest(
-      url,
-      {
-        headers: {
-          Authorization: `Basic ${Buffer.from(`${store.username}:${store.password}`).toString('base64')}`,
-        },
-        timeout,
+async function fetchStore(store: ArchiveStore, path: string, signal: AbortSignal): Promise<Response> {
+  const url = new URL(path, store.url.replace(/\/?$/, '/'));
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${store.username}:${store.password}`).toString('base64')}`,
+        // fetch would otherwise decode a compressed response, so its bytes and Content-Length would differ.
+        'Accept-Encoding': 'identity',
       },
-      (response) => {
-        if (response.statusCode !== 200) {
-          response.destroy();
-          reject(
-            response.statusCode === 404
-              ? new HttpError(404, 'not_found', 'Archive not found.')
-              : unavailable(),
-          );
-        } else resolve(response);
-      },
-    );
-    request.on('timeout', () => request.destroy(new Error('Archive storage timed out.')));
-    request.on('error', () => reject(unavailable()));
-    request.end();
-  });
+      redirect: 'manual',
+      signal,
+    });
+  } catch {
+    throw unavailable();
+  }
+  if (response.status !== 200) {
+    await response.body?.cancel().catch(() => undefined);
+    throw response.status === 404 ? new HttpError(404, 'not_found', 'Archive not found.') : unavailable();
+  }
+  return response;
 }
 
-export const archiveFile = (store: ArchiveStore, uuid: string, name: string) =>
-  fetchStore(store, `${encodeURIComponent(uuid)}/${encodeURIComponent(name)}`, DOWNLOAD_TIMEOUT_MS);
+/** Aborting `signal` closes the storage connection, including mid-stream. */
+export const archiveFile = (store: ArchiveStore, uuid: string, name: string, signal: AbortSignal) =>
+  fetchStore(store, `${encodeURIComponent(uuid)}/${encodeURIComponent(name)}`, signal);
 
 // NGINX autoindex JSON includes directories and file modification times in HTTP date format.
 const IndexSchema = z.array(
@@ -100,13 +94,18 @@ const IndexSchema = z.array(
 
 export async function listArchives(store: ArchiveStore, uuid: string): Promise<SupportAssistArchive[]> {
   try {
-    const response = await fetchStore(store, `${encodeURIComponent(uuid)}/`, LIST_TIMEOUT_MS);
-    const chunks: Buffer[] = [];
+    const response = await fetchStore(
+      store,
+      `${encodeURIComponent(uuid)}/`,
+      AbortSignal.timeout(LIST_TIMEOUT_MS),
+    );
+    const chunks: Uint8Array[] = [];
     let bytes = 0;
-    for await (const chunk of response) {
+    for await (const chunk of response.body ?? []) {
       bytes += chunk.length;
+      // Leaving the loop cancels the stream, closing the connection.
       if (bytes > MAX_INDEX_BYTES) throw new Error('Archive index too large.');
-      chunks.push(Buffer.from(chunk));
+      chunks.push(chunk);
     }
     const entries = IndexSchema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
     return entries

@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import { SupportAssistTaskSchema, supportAssistTaskPath, supportAssistTone } from '@nodedash/shared';
+import { useQueryClient } from '@tanstack/react-query';
 import { Play } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
@@ -32,14 +33,15 @@ import {
 import { Progress, Spinner } from '@/components/ui/misc';
 import type { useSupportAssist } from '@/features/node/use-support-assist';
 import { api } from '@/lib/api/endpoints';
-import { ApiRequestError, errorMessage, isForbidden } from '@/lib/api/client';
+import { qk } from '@/lib/api/keys';
+import { ApiRequestError, errorMessage, isForbidden, isUnauthenticated } from '@/lib/api/client';
 import { formatBytes, formatTimestamp } from '@/lib/format';
 import { ErrorPanel } from '../status';
 
 type Assist = ReturnType<typeof useSupportAssist>;
 
 export const SUPPORT_ASSIST_FORBIDDEN =
-  'Ironic denied vendor passthru on this node (baremetal:node:vendor_passthru). SupportAssist needs that permission, usually the admin role in the project that owns the node, or a system admin.';
+  'Ironic denied vendor passthru on this node (baremetal:node:vendor_passthru). SupportAssist needs that permission. Ironic’s default policy grants it only to system administrators; ask whoever runs Ironic here if your deployment grants it more widely.';
 
 /** Replaces Ironic's bare access-denied text with what the user needs. */
 export const assistError = (error: unknown): unknown =>
@@ -298,13 +300,11 @@ export function ArchivesCard({
                       {formatBytes(archive.size)}
                     </td>
                     <td>
-                      <a
-                        className="text-primary underline"
+                      <ArchiveDownloadLink
+                        archives={archives}
                         href={api.supportAssistDownloadUrl(region, uuid, archive.name)}
-                        download
-                      >
-                        Download
-                      </a>
+                        name={archive.name}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -324,6 +324,55 @@ export function ArchivesCard({
         )}
       </CardContent>
     </Card>
+  );
+}
+
+/**
+ * A native download streams the ZIP without buffering it in the page, but the browser saves whatever
+ * the server answers, so an error would be saved as a broken ZIP. Re-listing first runs the same
+ * session, permission and storage checks as the download, and confirms the archive still exists.
+ */
+function ArchiveDownloadLink({
+  archives,
+  href,
+  name,
+}: {
+  archives: Assist['archives'];
+  href: string;
+  name: string;
+}) {
+  const queryClient = useQueryClient();
+  return (
+    <a
+      className="text-primary underline"
+      href={href}
+      download
+      onClick={(event) => {
+        const link = event.currentTarget;
+        if (link.dataset.checked) {
+          delete link.dataset.checked;
+          return;
+        }
+        // New-tab, save-as and other modified clicks stay with the browser.
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        void archives.refetch().then((result) => {
+          if (result.isError) {
+            // Refreshing the session sends an expired one to sign-in; the card shows any other error.
+            if (isUnauthenticated(result.error)) void queryClient.invalidateQueries({ queryKey: qk.session });
+            return;
+          }
+          if (!result.data?.some((archive) => archive.name === name)) {
+            toast.error('This archive is no longer available.');
+            return;
+          }
+          link.dataset.checked = 'true';
+          link.click();
+        });
+      }}
+    >
+      Download
+    </a>
   );
 }
 

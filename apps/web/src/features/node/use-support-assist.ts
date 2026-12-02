@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   SUPPORT_ASSIST_DRIVER,
+  supportAssistTaskPath,
   supportsSupportAssist,
   supportsSupportAssistEulaAcceptance,
 } from '@nodedash/shared';
@@ -89,25 +90,18 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
     refetchIntervalInBackground: true,
   });
   const completed = !job.data?.is_processing && (job.data?.task_state ?? job.data?.job_state) === 'Completed';
-  // Capture the first archive list for each tracked job, including jobs that already finished.
-  const beforeJob = useRef<{ region: string; uuid: string; taskMonitor: string; names: Set<string> } | null>(
-    null,
-  );
-  const matchesJob =
-    beforeJob.current?.region === region &&
-    beforeJob.current.uuid === uuid &&
-    beforeJob.current.taskMonitor === options.taskMonitor;
-  if (options.taskMonitor && archives.data && !matchesJob) {
-    beforeJob.current = {
-      region,
-      uuid,
-      taskMonitor: options.taskMonitor,
-      names: new Set(archives.data.map((archive) => archive.name)),
-    };
-  } else if (!matchesJob) {
-    beforeJob.current = null;
-  }
-  const before = beforeJob.current?.names;
+  // The archive list from before the tracked job could have uploaded, so its new archive can be told
+  // apart. It is taken when the job starts here, or when a resumed job is first seen running. A resumed
+  // job that has already finished has none: its archive may already be listed, so nothing is awaited.
+  const [snapshot, setSnapshot] = useState<{ jobKey: string; names: Set<string> } | null>(null);
+  const jobKeyFor = (taskMonitor: string) => [region, uuid, taskMonitor].join('\n');
+  const jobKey = jobKeyFor(options.taskMonitor);
+  const before = !!options.taskMonitor && snapshot?.jobKey === jobKey ? snapshot.names : undefined;
+  const processing = job.data?.is_processing === true;
+  useEffect(() => {
+    if (!options.taskMonitor || !processing || !archives.data || before) return;
+    setSnapshot({ jobKey, names: new Set(archives.data.map((archive) => archive.name)) });
+  }, [options.taskMonitor, processing, archives.data, before, jobKey]);
   useEffect(() => {
     if (!options.enabled || !options.taskMonitor || !completed) return;
     void queryClient.invalidateQueries({ queryKey: [...qk.supportAssist(region, uuid), 'archives'] });
@@ -124,6 +118,12 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
   }, [queryClient, region, uuid, options.enabled, options.taskMonitor, completed, before]);
   const start = useMutation({
     mutationFn: () => api.startSupportAssist(region, uuid),
+    onMutate: () => ({ names: archives.data && new Set(archives.data.map((archive) => archive.name)) }),
+    onSuccess: (task, _variables, context) => {
+      if (task.task_monitor && context?.names) {
+        setSnapshot({ jobKey: jobKeyFor(supportAssistTaskPath(task.task_monitor)), names: context.names });
+      }
+    },
     onSettled: () => {
       if (eula.data?.auto_accept && !eula.data.accepted) {
         void queryClient.invalidateQueries({ queryKey: [...key, 'eula'] });

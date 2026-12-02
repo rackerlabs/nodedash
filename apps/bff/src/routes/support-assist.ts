@@ -23,6 +23,7 @@ import {
   supportsSupportAssistEulaAcceptance,
   type VendorPassthruMethods,
 } from '@nodedash/shared';
+import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { audit } from '../audit.ts';
@@ -40,9 +41,9 @@ interface NodeParams {
 
 export function registerSupportAssistRoutes(
   app: FastifyInstance,
+  config: Config,
   keystone: KeystoneClient,
   ironic: IronicClient,
-  config: Config,
 ): void {
   async function methodsFor(target: IronicTarget, uuid: string): Promise<VendorPassthruMethods> {
     return ironic.json<VendorPassthruMethods>(target, nodePath(uuid, '/vendor_passthru/methods'));
@@ -178,34 +179,39 @@ export function registerSupportAssistRoutes(
         if (!finished) record(outcome);
         finished = true;
       };
+      // Aborting closes the storage connection, whichever side ends first.
+      const storage = new AbortController();
+      let body: Readable | undefined;
+      // Registered before storage answers, so a browser that leaves while storage is still sending headers
+      // closes that connection too. Completion means sent by this server, not saved by the browser.
+      reply.raw.once('close', () => {
+        storage.abort();
+        body?.destroy();
+        finish(reply.raw.writableFinished ? 'succeeded' : 'failed');
+      });
       let response;
       try {
-        response = await archiveFile(store, uuid, name);
+        response = await archiveFile(store, uuid, name, storage.signal);
       } catch (error) {
         finish('failed');
         throw error;
       }
       if (reply.raw.destroyed) {
-        response.destroy();
         finish('failed');
         return reply;
       }
-      // Completion means sent by this server, not saved or verified by the browser.
+      body = response.body ? Readable.fromWeb(response.body) : Readable.from([]);
       reply.raw.once('finish', () => finish('succeeded'));
-      // Keep cancellation active until the browser response closes.
-      reply.raw.once('close', () => {
-        response.destroy();
-        finish(reply.raw.writableFinished ? 'succeeded' : 'failed');
-      });
-      response.once('error', () => finish('failed'));
-      response.once('close', () => {
-        if (!response.complete) finish('failed');
-      });
+      // A truncated or reset storage response errors the stream rather than ending it.
+      body.once('error', () => finish('failed'));
       reply.type('application/zip').header('Content-Disposition', `attachment; filename="${name}"`);
       reply.header('X-Content-Type-Options', 'nosniff');
-      if (response.headers['content-length'])
-        reply.header('Content-Length', response.headers['content-length']);
-      return reply.send(response);
+      // fetch decodes a compressed body that storage sends despite Accept-Encoding: identity, so the
+      // upstream length would not match the bytes sent; fall back to chunked encoding then.
+      const length = response.headers.get('content-length');
+      const encoding = response.headers.get('content-encoding');
+      if (length && (!encoding || encoding === 'identity')) reply.header('Content-Length', length);
+      return reply.send(body);
     },
   );
 

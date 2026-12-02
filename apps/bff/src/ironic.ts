@@ -20,8 +20,7 @@ import {
   type CapabilityReport,
   type IronicNode,
 } from '@nodedash/shared';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { errors as undiciErrors, request as undiciRequest } from 'undici';
 import type { Config } from './config.ts';
 import { fromUpstream, HttpError } from './errors.ts';
 import { redactSecrets } from './redact.ts';
@@ -50,31 +49,32 @@ async function fetchText(url: URL, init: globalThis.RequestInit) {
 }
 
 /**
- * Socket idle limit for GET-with-body calls, which fetch's own timeouts do not cover.
- * Longer than Ironic's usual 60 s conductor RPC timeout, so Ironic's own error reaches the user first.
+ * Limit for GET-with-body calls, which have no other timeout here. Longer than Ironic's usual 60 s
+ * conductor RPC timeout, so Ironic's own error reaches the user first.
  */
 const GET_WITH_BODY_TIMEOUT_MS = 90_000;
 
-function getWithBody(url: URL, headers: Record<string, string>, payload: string, timeout: number) {
-  return new Promise<{ status: number; text: string }>((resolve, reject) => {
-    const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
-    const request = send(
-      url,
-      { method: 'GET', headers: { ...headers, 'Content-Length': Buffer.byteLength(payload) }, timeout },
-      (response) => {
-        response.setEncoding('utf8');
-        let text = '';
-        response.on('data', (chunk: string) => (text += chunk));
-        response.on('end', () => resolve({ status: response.statusCode ?? 502, text }));
-        response.on('error', reject);
-      },
-    );
-    request.on('timeout', () =>
-      request.destroy(new HttpError(504, 'upstream_error', 'Ironic did not respond in time.')),
-    );
-    request.on('error', reject);
-    request.end(payload);
-  });
+/**
+ * Fetch forbids GET bodies, so this uses undici's request(): the client fetch is built on, sharing its
+ * global dispatcher and therefore any proxy or TLS settings applied to fetch. That holds only while the
+ * npm undici and the one bundled with Node share a major version, which ironic.test.ts checks.
+ */
+async function getWithBody(url: URL, headers: Record<string, string>, payload: string, timeout: number) {
+  try {
+    const response = await undiciRequest(url, {
+      method: 'GET',
+      headers,
+      body: payload,
+      headersTimeout: timeout,
+      bodyTimeout: timeout,
+    });
+    return { status: response.statusCode, text: await response.body.text() };
+  } catch (error) {
+    if (error instanceof undiciErrors.HeadersTimeoutError || error instanceof undiciErrors.BodyTimeoutError) {
+      throw new HttpError(504, 'upstream_error', 'Ironic did not respond in time.');
+    }
+    throw error;
+  }
 }
 
 export class IronicClient {
@@ -128,7 +128,7 @@ export class IronicClient {
 
     const method = init.method ?? 'GET';
     const payload = init.body === undefined ? undefined : JSON.stringify(init.body);
-    // Fetch forbids GET bodies, but Ironic vendor passthru requires JSON arguments.
+    // Ironic vendor passthru reads its arguments from a JSON body, GET included.
     const { status, text } =
       method === 'GET' && payload !== undefined
         ? await getWithBody(url, headers, payload, this.getWithBodyTimeoutMs)
