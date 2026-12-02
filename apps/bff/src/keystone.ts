@@ -24,7 +24,7 @@ import {
 } from '@nodedash/shared';
 import { z } from 'zod';
 import type { Config } from './config.ts';
-import { fromUpstream, HttpError, unauthenticated } from './errors.ts';
+import { fromUpstream, HttpError, unauthenticated, unreachable } from './errors.ts';
 
 /** Treat a token as expired this long before Keystone would, to avoid races. */
 export const EXPIRY_SKEW_MS = 60_000;
@@ -135,13 +135,19 @@ export class KeystoneClient {
     if (init.subjectToken) headers['X-Subject-Token'] = init.subjectToken;
     if (init.body !== undefined) headers['Content-Type'] = 'application/json';
 
-    const response = await fetch(`${this.config.keystoneUrl}${path}`, {
-      method: init.method ?? 'GET',
-      headers,
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    });
-
-    const text = await response.text();
+    const payload = init.body === undefined ? undefined : JSON.stringify(init.body);
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(`${this.config.keystoneUrl}${path}`, {
+        method: init.method ?? 'GET',
+        headers,
+        body: payload,
+      });
+      text = await response.text();
+    } catch (error) {
+      throw unreachable('Keystone', error);
+    }
     let body: unknown = null;
     try {
       body = text ? JSON.parse(text) : null;

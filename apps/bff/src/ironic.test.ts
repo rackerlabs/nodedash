@@ -14,9 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import { createServer, type Server } from 'node:http';
+import { once } from 'node:events';
 import { createRequire } from 'node:module';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { AddressInfo } from 'node:net';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from './config.ts';
+import { HttpError } from './errors.ts';
 import { IronicClient, ironicMessage } from './ironic.ts';
 
 /** Ironic reports failures in several shapes depending on version and driver. */
@@ -96,6 +100,99 @@ describe('allNodes', () => {
     const client = new IronicClient(config);
     await client.allNodes({ token: 'token', endpoint: 'https://ironic.east2.example.invalid' });
     expect(new URLSearchParams(listed[0]).has('include_children')).toBe(false);
+  });
+});
+
+/** A port nothing listens on: bound once to get a free number, then closed. */
+async function closedPort(): Promise<number> {
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address() as AddressInfo;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+/** Calls `call` and returns the error it rejects with. */
+async function rejection(call: () => Promise<unknown>): Promise<HttpError> {
+  const error = await call().then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(error).toBeInstanceOf(HttpError);
+  return error as HttpError;
+}
+
+describe('unreachable Ironic', () => {
+  const config = loadConfig({
+    PUBLIC_URL: 'https://nodes.example.invalid',
+    KEYSTONE_URL: 'https://keystone.example.invalid',
+    SESSION_KEYS: Buffer.alloc(32, 1).toString('base64'),
+  } as NodeJS.ProcessEnv);
+  let server: Server;
+  let endpoint: string;
+
+  // Answers the version probe, then drops the connection on every other request.
+  beforeEach(async () => {
+    server = createServer((req, res) => {
+      if (req.url === '/v1') {
+        res.setHeader('X-OpenStack-Ironic-API-Maximum-Version', '1.114');
+        return res.end('{}');
+      }
+      req.socket.destroy();
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('reports a refused connection as a 502 naming Ironic, not an unexplained 500', async () => {
+    const target = { token: 'token', endpoint: `http://127.0.0.1:${await closedPort()}` };
+    const error = await rejection(() => new IronicClient(config).json(target, '/v1/nodes'));
+    expect(error).toMatchObject({
+      status: 502,
+      code: 'upstream_error',
+      message: 'Could not reach Ironic.',
+      detail: 'ECONNREFUSED',
+    });
+    // The underlying error is kept for the server log.
+    expect(error.cause).toBeInstanceOf(Error);
+  });
+
+  it('reports a dropped connection on fetch and GET-with-body requests alike', async () => {
+    const client = new IronicClient(config);
+    const target = { token: 'token', endpoint };
+    for (const init of [{}, { method: 'POST', body: {} }, { method: 'GET', body: { task_monitor: '/x' } }]) {
+      const error = await rejection(() => client.json(target, '/v1/nodes/n1/vendor_passthru/x', init));
+      expect(error).toMatchObject({
+        status: 502,
+        message: 'Could not reach Ironic.',
+        detail: 'UND_ERR_SOCKET',
+      });
+    }
+  });
+
+  it('reports a GET-with-body request that gets no answer in time as a 504', async () => {
+    server.removeAllListeners('request');
+    server.on('request', (req, res) => {
+      if (req.url !== '/v1') return;
+      res.setHeader('X-OpenStack-Ironic-API-Maximum-Version', '1.114');
+      res.end('{}');
+    });
+    const client = new IronicClient(config, { getWithBodyTimeoutMs: 100 });
+    const error = await rejection(() =>
+      client.json({ token: 'token', endpoint }, '/v1/nodes/n1/vendor_passthru/get_job_status', {
+        method: 'GET',
+        body: { task_monitor: '/x' },
+      }),
+    );
+    expect(error).toMatchObject({
+      status: 504,
+      message: 'Ironic did not respond in time.',
+      detail: 'UND_ERR_HEADERS_TIMEOUT',
+    });
   });
 });
 

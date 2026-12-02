@@ -20,9 +20,9 @@ import {
   type CapabilityReport,
   type IronicNode,
 } from '@nodedash/shared';
-import { errors as undiciErrors, request as undiciRequest } from 'undici';
+import { request as undiciRequest } from 'undici';
 import type { Config } from './config.ts';
-import { fromUpstream, HttpError } from './errors.ts';
+import { fromUpstream, unreachable } from './errors.ts';
 import { redactSecrets } from './redact.ts';
 
 /** How long to trust a cached microversion negotiation. */
@@ -44,8 +44,12 @@ export interface IronicTarget {
 type RequestInit = { method?: string; body?: unknown; query?: Record<string, string | number | undefined> };
 
 async function fetchText(url: URL, init: globalThis.RequestInit) {
-  const response = await fetch(url, init);
-  return { status: response.status, text: await response.text() };
+  try {
+    const response = await fetch(url, init);
+    return { status: response.status, text: await response.text() };
+  } catch (error) {
+    throw unreachable('Ironic', error);
+  }
 }
 
 /**
@@ -70,10 +74,7 @@ async function getWithBody(url: URL, headers: Record<string, string>, payload: s
     });
     return { status: response.statusCode, text: await response.body.text() };
   } catch (error) {
-    if (error instanceof undiciErrors.HeadersTimeoutError || error instanceof undiciErrors.BodyTimeoutError) {
-      throw new HttpError(504, 'upstream_error', 'Ironic did not respond in time.');
-    }
-    throw error;
+    throw unreachable('Ironic', error);
   }
 }
 
@@ -99,9 +100,12 @@ export class IronicClient {
     const cached = this.versionCache.get(endpoint);
     if (cached && Date.now() - cached.fetchedAt < VERSION_CACHE_MS) return cached.report;
 
-    const response = await fetch(`${endpoint}/v1`, {
-      headers: { Accept: 'application/json' },
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${endpoint}/v1`, { headers: { Accept: 'application/json' } });
+    } catch (error) {
+      throw unreachable('Ironic', error);
+    }
     const serverMax = response.headers.get('x-openstack-ironic-api-maximum-version');
     const report = buildCapabilityReport(serverMax);
     this.versionCache.set(endpoint, { report, fetchedAt: Date.now() });
