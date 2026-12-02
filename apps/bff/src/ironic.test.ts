@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from './config.ts';
 import { IronicClient, ironicMessage } from './ironic.ts';
@@ -95,5 +96,13 @@ describe('allNodes', () => {
     const client = new IronicClient(config);
     await client.allNodes({ token: 'token', endpoint: 'https://ironic.east2.example.invalid' });
     expect(new URLSearchParams(listed[0]).has('include_children')).toBe(false);
+  });
+});
+
+describe('undici', () => {
+  // getWithBody relies on npm undici sharing Node's fetch dispatcher, which holds within one major version.
+  it('matches the major version of the undici bundled with Node', () => {
+    const { version } = createRequire(import.meta.url)('undici/package.json') as { version: string };
+    expect(version.split('.')[0]).toBe(process.versions.undici!.split('.')[0]);
   });
 });

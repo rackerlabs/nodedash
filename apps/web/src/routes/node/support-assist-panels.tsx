@@ -34,7 +34,7 @@ import { Progress, Spinner } from '@/components/ui/misc';
 import type { useSupportAssist } from '@/features/node/use-support-assist';
 import { api } from '@/lib/api/endpoints';
 import { qk } from '@/lib/api/keys';
-import { ApiRequestError, errorMessage, isForbidden } from '@/lib/api/client';
+import { ApiRequestError, errorMessage, isForbidden, isUnauthenticated } from '@/lib/api/client';
 import { formatBytes, formatTimestamp } from '@/lib/format';
 import { ErrorPanel } from '../status';
 
@@ -300,7 +300,11 @@ export function ArchivesCard({
                       {formatBytes(archive.size)}
                     </td>
                     <td>
-                      <ArchiveDownloadLink href={api.supportAssistDownloadUrl(region, uuid, archive.name)} />
+                      <ArchiveDownloadLink
+                        archives={archives}
+                        href={api.supportAssistDownloadUrl(region, uuid, archive.name)}
+                        name={archive.name}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -325,9 +329,18 @@ export function ArchivesCard({
 
 /**
  * A native download streams the ZIP without buffering it in the page, but the browser saves whatever
- * the server answers, so an expired session would be saved as a broken ZIP. Check the session first.
+ * the server answers, so an error would be saved as a broken ZIP. Re-listing first runs the same
+ * session, permission and storage checks as the download, and confirms the archive still exists.
  */
-function ArchiveDownloadLink({ href }: { href: string }) {
+function ArchiveDownloadLink({
+  archives,
+  href,
+  name,
+}: {
+  archives: Assist['archives'];
+  href: string;
+  name: string;
+}) {
   const queryClient = useQueryClient();
   return (
     <a
@@ -336,20 +349,26 @@ function ArchiveDownloadLink({ href }: { href: string }) {
       download
       onClick={(event) => {
         const link = event.currentTarget;
-        if (link.dataset.sessionChecked) {
-          delete link.dataset.sessionChecked;
+        if (link.dataset.checked) {
+          delete link.dataset.checked;
           return;
         }
+        // New-tab, save-as and other modified clicks stay with the browser.
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
-        queryClient.fetchQuery({ queryKey: qk.session, queryFn: () => api.session(), staleTime: 0 }).then(
-          (session) => {
-            // Updating the session cache is enough: RequireAuth then sends the user to sign in.
-            if (!session.authenticated) return;
-            link.dataset.sessionChecked = 'true';
-            link.click();
-          },
-          (error) => toast.error('Could not start the download', { description: errorMessage(error) }),
-        );
+        void archives.refetch().then((result) => {
+          if (result.isError) {
+            // Refreshing the session sends an expired one to sign-in; the card shows any other error.
+            if (isUnauthenticated(result.error)) void queryClient.invalidateQueries({ queryKey: qk.session });
+            return;
+          }
+          if (!result.data?.some((archive) => archive.name === name)) {
+            toast.error('This archive is no longer available.');
+            return;
+          }
+          link.dataset.checked = 'true';
+          link.click();
+        });
       }}
     >
       Download

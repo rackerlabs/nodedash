@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import { createServer, get, type Server } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { once } from 'node:events';
 import { connect, type AddressInfo } from 'node:net';
 import { Agent, getGlobalDispatcher, setGlobalDispatcher, type Dispatcher } from 'undici';
@@ -37,9 +38,10 @@ vi.mock('../audit.ts', () => ({ audit: vi.fn() }));
  * undici.request share the global dispatcher, so every host connects to the local server over plain
  * TCP while keeping the requested host for assertions.
  */
-function localDispatcher(port: number) {
+function localDispatcher(port: number, connectedHosts: string[]) {
   return new Agent({
-    connect: (_options, callback) => {
+    connect: (options, callback) => {
+      connectedHosts.push(options.hostname);
       const socket = connect(port, '127.0.0.1');
       socket.once('connect', () => callback(null, socket));
       socket.once('error', (error) => callback(error, null));
@@ -83,6 +85,12 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
   let calls: Array<{ path: string; method: string; body: string; token?: string; version?: string }>;
   let previousDispatcher: Dispatcher;
   let dispatcher: Agent;
+  let connectedHosts: string[];
+  let truncateArchive: boolean;
+  let gzipArchive: boolean;
+  let hangArchive: boolean;
+  let storageWaiting: Promise<void>;
+  let storageWaitingResolve: () => void;
 
   beforeEach(async () => {
     vi.mocked(audit).mockClear();
@@ -96,6 +104,12 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     hangJob = false;
     storageStatus = 200;
     streaming = false;
+    truncateArchive = false;
+    gzipArchive = false;
+    hangArchive = false;
+    storageWaiting = new Promise((resolve) => {
+      storageWaitingResolve = resolve;
+    });
     oversizedIndex = false;
     produced = 0;
     storageClosed = new Promise((resolve) => {
@@ -141,6 +155,18 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
           res.statusCode = 404;
           return res.end();
         }
+        if (hangArchive) {
+          // Accept the request but never send headers.
+          req.once('close', closeStorage);
+          return storageWaitingResolve();
+        }
+        if (gzipArchive) {
+          // Ignores Accept-Encoding: identity, as a misconfigured proxy might.
+          const compressed = gzipSync(Buffer.from([0x50, 0x4b, 0, 1, 2, 3, 4, 5]));
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Length', String(compressed.length));
+          return res.end(compressed);
+        }
         if (streaming) {
           const chunk = Buffer.alloc(64 * 1024);
           const timer = setInterval(() => {
@@ -155,6 +181,7 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
         }
         res.setHeader('Content-Length', '8');
         res.write(Buffer.from([0x50, 0x4b, 0, 1]));
+        if (truncateArchive) return setImmediate(() => res.destroy());
         return setImmediate(() => res.end(Buffer.from([2, 3, 4, 5])));
       }
       let body = '';
@@ -228,9 +255,11 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     upstream.listen(0, '127.0.0.1');
     await once(upstream, 'listening');
     previousDispatcher = getGlobalDispatcher();
-    dispatcher = localDispatcher((upstream.address() as AddressInfo).port);
+    connectedHosts = [];
+    dispatcher = localDispatcher((upstream.address() as AddressInfo).port, connectedHosts);
     setGlobalDispatcher(dispatcher);
-    const endpoint = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+    // Resolvable only through the test dispatcher, so every Ironic call proves it uses the shared dispatcher.
+    const endpoint = `http://ironic.north1.example.invalid:${(upstream.address() as AddressInfo).port}`;
     config = loadConfig({
       SUPPORT_ASSIST_ARCHIVE_URL: `https://cdn.{region}.example.invalid:${(upstream.address() as AddressInfo).port}/supportassist-archives/`,
       SUPPORT_ASSIST_ARCHIVE_USERNAME: 'reader',
@@ -331,6 +360,48 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     expect(vi.mocked(audit).mock.calls.map(([, entry]) => entry.outcome)).toEqual(['requested', 'failed']);
     expect(produced).toBeGreaterThan(0);
     expect(produced).toBeLessThan(4 * 1024 * 1024);
+  });
+
+  it('closes storage when the browser leaves before storage sends headers', async () => {
+    hangArchive = true;
+    const origin = await app.listen({ port: 0, host: '127.0.0.1' });
+    const client = get(`${origin}${base}/support-assist/archives/${archive}`);
+    client.on('error', () => undefined);
+    await storageWaiting;
+    client.destroy();
+    // Without the early abort this waits for undici's 300 s headers timeout and the test times out.
+    await storageClosed;
+    await vi.waitFor(() =>
+      expect(vi.mocked(audit).mock.calls.map(([, entry]) => entry.outcome)).toEqual(['requested', 'failed']),
+    );
+  });
+
+  it('drops a compressed upstream length that no longer matches the decoded bytes', async () => {
+    gzipArchive = true;
+    const response = await app.inject(`${base}/support-assist/archives/${archive}`);
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['content-length']).not.toBe(
+      String(gzipSync(Buffer.from([0x50, 0x4b, 0, 1, 2, 3, 4, 5])).length),
+    );
+    expect(response.rawPayload).toEqual(Buffer.from([0x50, 0x4b, 0, 1, 2, 3, 4, 5]));
+  });
+
+  it('audits a download that storage cuts short as failed, not succeeded', async () => {
+    truncateArchive = true;
+    const origin = await app.listen({ port: 0, host: '127.0.0.1' });
+    const received = await new Promise<number>((resolve) => {
+      get(`${origin}${base}/support-assist/archives/${archive}`, (response) => {
+        expect(response.headers['content-length']).toBe('8');
+        let bytes = 0;
+        response.on('data', (chunk: Buffer) => (bytes += chunk.length));
+        response.once('close', () => resolve(bytes));
+        response.on('error', () => undefined);
+      }).on('error', () => resolve(-1));
+    });
+    expect(received).toBeLessThan(8);
+    await vi.waitFor(() =>
+      expect(vi.mocked(audit).mock.calls.map(([, entry]) => entry.outcome)).toEqual(['requested', 'failed']),
+    );
   });
 
   it('checks vendor permissions for both listing and direct downloads on every request', async () => {
@@ -553,6 +624,17 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
       token: 'user-scoped-token',
       version: '1.114',
     });
+  });
+
+  it('sends Ironic calls through the global dispatcher, GET-with-body polling included', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: `${base}/support-assist/job`,
+      payload: { task_monitor: monitor },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(calls.map((call) => call.path)).toContainEqual(expect.stringMatching(/\/get_job_status$/));
+    expect(new Set(connectedHosts)).toEqual(new Set(['ironic.north1.example.invalid']));
   });
 
   it('propagates job permission errors', async () => {

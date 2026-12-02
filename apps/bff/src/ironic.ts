@@ -56,7 +56,8 @@ const GET_WITH_BODY_TIMEOUT_MS = 90_000;
 
 /**
  * Fetch forbids GET bodies, so this uses undici's request(): the client fetch is built on, sharing its
- * global dispatcher and therefore any proxy or TLS settings applied to fetch.
+ * global dispatcher and therefore any proxy or TLS settings applied to fetch. That holds only while the
+ * npm undici and the one bundled with Node share a major version, which ironic.test.ts checks.
  */
 async function getWithBody(url: URL, headers: Record<string, string>, payload: string, timeout: number) {
   try {
