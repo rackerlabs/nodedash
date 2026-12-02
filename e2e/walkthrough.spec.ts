@@ -750,8 +750,8 @@ test.describe('SupportAssist', () => {
 
   /**
    * Stubs a resumed job that reports running for `runningPolls` polls, then Completed. Its archive is in
-   * storage from poll `uploadedAtPoll` on. `failFirstList` fails the first archive list; `listAfterFirstPoll`
-   * holds the first list until the first poll has answered.
+   * storage from poll `uploadedAtPoll` on. `failFirstList` fails the first archive list. `listDuringFirstPoll`
+   * holds the first list until the first poll is sent, then answers it before that poll's answer arrives.
    */
   async function stubResumedJob(
     page: Page,
@@ -760,7 +760,7 @@ test.describe('SupportAssist', () => {
       runningPolls: number;
       uploadedAtPoll: number;
       failFirstList?: boolean;
-      listAfterFirstPoll?: boolean;
+      listDuringFirstPoll?: boolean;
     },
   ) {
     await page.evaluate(
@@ -768,7 +768,7 @@ test.describe('SupportAssist', () => {
         let polls = 0;
         let lists = 0;
         let firstPoll!: () => void;
-        const firstPollDone = new Promise<void>((resolve) => (firstPoll = resolve));
+        const firstPollSent = new Promise<void>((resolve) => (firstPoll = resolve));
         const original = window.fetch;
         window.fetch = async (input, init) => {
           const url = input instanceof Request ? input.url : String(input);
@@ -776,6 +776,9 @@ test.describe('SupportAssist', () => {
             polls += 1;
             const running = polls <= config.runningPolls;
             firstPoll();
+            // Lets the released list arrive first, the order response times alone would misread.
+            if (config.listDuringFirstPoll && polls === 1)
+              await new Promise((resolve) => setTimeout(resolve, 500));
             return Response.json({
               task_monitor: taskMonitor,
               is_processing: running,
@@ -788,7 +791,7 @@ test.describe('SupportAssist', () => {
           }
           if (url.endsWith('/support-assist/archives')) {
             lists += 1;
-            if (config.listAfterFirstPoll && lists === 1) await firstPollDone;
+            if (config.listDuringFirstPoll && lists === 1) await firstPollSent;
             if (config.failFirstList && lists === 1) {
               return Response.json(
                 {
@@ -838,14 +841,21 @@ test.describe('SupportAssist', () => {
     });
   });
 
-  test('does not take a baseline from a list fetched after the last running poll', async ({ page }) => {
+  test('does not take a baseline from a list that arrived while the running poll was in flight', async ({
+    page,
+  }) => {
     test.setTimeout(60_000);
     await signIn(page);
     await chooseProject(page);
     const uuid = await idracNodeUuid(page);
     const taskMonitor = '/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_789';
-    // Poll 1 reports running, then the upload lands and the list loads; poll 2 reports Completed.
-    await stubResumedJob(page, taskMonitor, { runningPolls: 1, uploadedAtPoll: 1, listAfterFirstPoll: true });
+    // Poll 1 is sent, the upload lands and the list loads, then poll 1 answers running; poll 2 reports
+    // Completed. The list arrived before that running answer but after the poll was sent.
+    await stubResumedJob(page, taskMonitor, {
+      runningPolls: 1,
+      uploadedAtPoll: 1,
+      listDuringFirstPoll: true,
+    });
     await openNodeMatching(page, uuid);
     await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
     await page.getByRole('textbox', { name: 'Resume a job' }).fill(taskMonitor);

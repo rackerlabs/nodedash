@@ -81,9 +81,17 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
         ? ARCHIVE_POLL_MS
         : false,
   });
+  // When the request behind the latest job answer was sent. Polls run one at a time, so this is set
+  // just before React Query stores that answer.
+  const pollSentAt = useRef(0);
   const job = useQuery({
     queryKey: [...key, 'job', options.taskMonitor],
-    queryFn: () => api.supportAssistJob(region, uuid, options.taskMonitor),
+    queryFn: async () => {
+      const sentAt = Date.now();
+      const result = await api.supportAssistJob(region, uuid, options.taskMonitor);
+      pollSentAt.current = sentAt;
+      return result;
+    },
     enabled: options.enabled && !!options.taskMonitor,
     retry: false,
     refetchInterval: (query) => (query.state.data?.is_processing && !query.state.error ? 10_000 : false),
@@ -91,8 +99,9 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
   });
   const completed = !job.data?.is_processing && (job.data?.task_state ?? job.data?.job_state) === 'Completed';
   // The archive list from before the tracked job could have uploaded, so its new archive can be told
-  // apart. It is taken when the job starts here, or for a resumed job from a list fetched before a poll
-  // that still reported it running: a list fetched after that poll may already hold the upload. A resumed
+  // apart. It is taken when the job starts here, or for a resumed job from a list that arrived before a
+  // poll reporting it running was sent. A list that arrived later may already hold the upload, even
+  // one arriving just before that poll's answer, so response times alone cannot order them. A resumed
   // job with no such list (it had already finished, or finished before one loaded) awaits nothing.
   const [snapshot, setSnapshot] = useState<{ jobKey: string; names: Set<string> } | null>(null);
   const jobKeyFor = (taskMonitor: string) => [region, uuid, taskMonitor].join('\n');
@@ -107,7 +116,7 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
   const refetchArchives = archives.refetch;
   useEffect(() => {
     if (!options.taskMonitor || !processing || before) return;
-    if (archives.data && archives.dataUpdatedAt <= job.dataUpdatedAt) {
+    if (archives.data && archives.dataUpdatedAt < pollSentAt.current) {
       setSnapshot({ jobKey, names: new Set(archives.data.map((archive) => archive.name)) });
     } else if (archivesRetryable && !archives.isFetching && retriedForPoll.current !== job.dataUpdatedAt) {
       retriedForPoll.current = job.dataUpdatedAt;
