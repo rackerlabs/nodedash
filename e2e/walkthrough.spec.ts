@@ -748,6 +748,117 @@ test.describe('SupportAssist', () => {
     await expect(page.getByText(/Checking every 10 seconds/)).toHaveCount(0);
   });
 
+  /**
+   * Stubs a resumed job that reports running for `runningPolls` polls, then Completed. Its archive is in
+   * storage from poll `uploadedAtPoll` on. `failFirstList` fails the first archive list; `listAfterFirstPoll`
+   * holds the first list until the first poll has answered.
+   */
+  async function stubResumedJob(
+    page: Page,
+    taskMonitor: string,
+    config: {
+      runningPolls: number;
+      uploadedAtPoll: number;
+      failFirstList?: boolean;
+      listAfterFirstPoll?: boolean;
+    },
+  ) {
+    await page.evaluate(
+      ({ taskMonitor, config }) => {
+        let polls = 0;
+        let lists = 0;
+        let firstPoll!: () => void;
+        const firstPollDone = new Promise<void>((resolve) => (firstPoll = resolve));
+        const original = window.fetch;
+        window.fetch = async (input, init) => {
+          const url = input instanceof Request ? input.url : String(input);
+          if (url.endsWith('/support-assist/job')) {
+            polls += 1;
+            const running = polls <= config.runningPolls;
+            firstPoll();
+            return Response.json({
+              task_monitor: taskMonitor,
+              is_processing: running,
+              task_state: running ? 'Running' : 'Completed',
+              task_status: 'OK',
+              percent_complete: running ? 50 : 100,
+              job_state: running ? 'Running' : 'Completed',
+              messages: [],
+            });
+          }
+          if (url.endsWith('/support-assist/archives')) {
+            lists += 1;
+            if (config.listAfterFirstPoll && lists === 1) await firstPollDone;
+            if (config.failFirstList && lists === 1) {
+              return Response.json(
+                {
+                  error: { code: 'upstream_error', message: 'SupportAssist archive storage is unavailable.' },
+                },
+                { status: 502 },
+              );
+            }
+            const older = {
+              name: 'TSR20260101120000_ABC1234.zip',
+              modified: '2026-01-01T12:00:00.000Z',
+              size: 22,
+            };
+            const newer = {
+              name: 'TSR20260102120000_ABC1234.zip',
+              modified: '2026-01-02T12:00:00.000Z',
+              size: 22,
+            };
+            return Response.json(polls >= config.uploadedAtPoll ? [newer, older] : [older]);
+          }
+          return original(input, init);
+        };
+      },
+      { taskMonitor, config },
+    );
+  }
+
+  test('retries a failed archive list so a resumed running job still awaits its archive', async ({
+    page,
+  }) => {
+    test.setTimeout(60_000);
+    await signIn(page);
+    await chooseProject(page);
+    const uuid = await idracNodeUuid(page);
+    const taskMonitor = '/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_456';
+    // Polls 1 and 2 report running; the archive lands with the completed third poll.
+    await stubResumedJob(page, taskMonitor, { runningPolls: 2, uploadedAtPoll: 3, failFirstList: true });
+    await openNodeMatching(page, uuid);
+    await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
+    await expect(page.getByText('Could not list archives')).toBeVisible();
+    await page.getByRole('textbox', { name: 'Resume a job' }).fill(taskMonitor);
+    await page.getByRole('button', { name: 'Poll job', exact: true }).click();
+    // The running job retries the list without a click, so it has a baseline when it completes.
+    await expect(page.getByRole('cell', { name: 'TSR20260101120000_ABC1234.zip' })).toBeVisible();
+    await expect(page.getByText('Collection job completed. The new archive is listed below.')).toBeVisible({
+      timeout: 40_000,
+    });
+  });
+
+  test('does not take a baseline from a list fetched after the last running poll', async ({ page }) => {
+    test.setTimeout(60_000);
+    await signIn(page);
+    await chooseProject(page);
+    const uuid = await idracNodeUuid(page);
+    const taskMonitor = '/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_789';
+    // Poll 1 reports running, then the upload lands and the list loads; poll 2 reports Completed.
+    await stubResumedJob(page, taskMonitor, { runningPolls: 1, uploadedAtPoll: 1, listAfterFirstPoll: true });
+    await openNodeMatching(page, uuid);
+    await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Resume a job' }).fill(taskMonitor);
+    await page.getByRole('button', { name: 'Poll job', exact: true }).click();
+    await expect(page.getByRole('cell', { name: 'TSR20260102120000_ABC1234.zip' })).toBeVisible();
+    // That list already holds this job's archive, so treating it as the baseline would wait for a
+    // "new" archive that never comes.
+    await expect(
+      page.getByText('Collection job completed. Refresh the archive list if the new archive is not shown.'),
+    ).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText(/Checking every 10 seconds/)).toHaveCount(0);
+  });
+
   test('re-checks access before downloading so an error is never saved as the ZIP', async ({ page }) => {
     await signIn(page);
     await chooseProject(page);

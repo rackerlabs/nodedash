@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   SUPPORT_ASSIST_DRIVER,
@@ -22,7 +22,7 @@ import {
   supportsSupportAssist,
   supportsSupportAssistEulaAcceptance,
 } from '@nodedash/shared';
-import { isForbidden } from '@/lib/api/client';
+import { ApiRequestError, isForbidden } from '@/lib/api/client';
 import { api } from '@/lib/api/endpoints';
 import { qk } from '@/lib/api/keys';
 import { useRegion } from '@/lib/paths';
@@ -91,17 +91,40 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
   });
   const completed = !job.data?.is_processing && (job.data?.task_state ?? job.data?.job_state) === 'Completed';
   // The archive list from before the tracked job could have uploaded, so its new archive can be told
-  // apart. It is taken when the job starts here, or when a resumed job is first seen running. A resumed
-  // job that has already finished has none: its archive may already be listed, so nothing is awaited.
+  // apart. It is taken when the job starts here, or for a resumed job from a list fetched before a poll
+  // that still reported it running: a list fetched after that poll may already hold the upload. A resumed
+  // job with no such list (it had already finished, or finished before one loaded) awaits nothing.
   const [snapshot, setSnapshot] = useState<{ jobKey: string; names: Set<string> } | null>(null);
   const jobKeyFor = (taskMonitor: string) => [region, uuid, taskMonitor].join('\n');
   const jobKey = jobKeyFor(options.taskMonitor);
   const before = !!options.taskMonitor && snapshot?.jobKey === jobKey ? snapshot.names : undefined;
   const processing = job.data?.is_processing === true;
+  // Archive access that is not configured stays that way, so a failed list is retried only otherwise.
+  const archivesRetryable =
+    archives.isError && !(archives.error instanceof ApiRequestError && archives.error.code === 'unsupported');
+  // Retries a failed list at most once per job poll, so a running job can still get a baseline.
+  const retriedForPoll = useRef(0);
+  const refetchArchives = archives.refetch;
   useEffect(() => {
-    if (!options.taskMonitor || !processing || !archives.data || before) return;
-    setSnapshot({ jobKey, names: new Set(archives.data.map((archive) => archive.name)) });
-  }, [options.taskMonitor, processing, archives.data, before, jobKey]);
+    if (!options.taskMonitor || !processing || before) return;
+    if (archives.data && archives.dataUpdatedAt <= job.dataUpdatedAt) {
+      setSnapshot({ jobKey, names: new Set(archives.data.map((archive) => archive.name)) });
+    } else if (archivesRetryable && !archives.isFetching && retriedForPoll.current !== job.dataUpdatedAt) {
+      retriedForPoll.current = job.dataUpdatedAt;
+      void refetchArchives();
+    }
+  }, [
+    options.taskMonitor,
+    processing,
+    before,
+    refetchArchives,
+    archives.data,
+    archives.dataUpdatedAt,
+    archives.isFetching,
+    archivesRetryable,
+    job.dataUpdatedAt,
+    jobKey,
+  ]);
   useEffect(() => {
     if (!options.enabled || !options.taskMonitor || !completed) return;
     void queryClient.invalidateQueries({ queryKey: [...qk.supportAssist(region, uuid), 'archives'] });
