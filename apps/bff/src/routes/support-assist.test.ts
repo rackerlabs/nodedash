@@ -14,9 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { createServer, get, type Server, type RequestOptions, type IncomingMessage } from 'node:http';
+import { createServer, get, type Server } from 'node:http';
 import { once } from 'node:events';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
+import { Agent, getGlobalDispatcher, setGlobalDispatcher, type Dispatcher } from 'undici';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SUPPORT_ASSIST_METHODS } from '@nodedash/shared';
@@ -31,19 +32,20 @@ import { registerSupportAssistRoutes } from './support-assist.ts';
 
 vi.mock('../audit.ts', () => ({ audit: vi.fn() }));
 
-// Exercise real HTTP streams locally without disabling production TLS verification.
-vi.mock('node:https', async () => {
-  const { request } = await import('node:http');
-  return {
-    request: (url: URL, options: RequestOptions, callback: (response: IncomingMessage) => void) => {
-      // Route every storage host to the local server, keeping the requested host for assertions.
-      const local = new URL(url);
-      local.protocol = 'http:';
-      local.hostname = '127.0.0.1';
-      return request(local, { ...options, headers: { ...options.headers, host: url.host } }, callback);
+/**
+ * Exercises real HTTP streams locally without disabling production TLS verification: fetch and
+ * undici.request share the global dispatcher, so every host connects to the local server over plain
+ * TCP while keeping the requested host for assertions.
+ */
+function localDispatcher(port: number) {
+  return new Agent({
+    connect: (_options, callback) => {
+      const socket = connect(port, '127.0.0.1');
+      socket.once('connect', () => callback(null, socket));
+      socket.once('error', (error) => callback(error, null));
     },
-  };
-});
+  });
+}
 
 const archive = 'TSR20260102120000_ABC1234.zip';
 const monitor = '/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_123';
@@ -75,9 +77,12 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
   let storageClosed: Promise<void>;
   let closeStorage: () => void;
   let storageHosts: string[];
+  let storageEncodings: Array<string | undefined>;
   let storageCalls: Array<{ path: string; auth?: string; token?: string }>;
 
   let calls: Array<{ path: string; method: string; body: string; token?: string; version?: string }>;
+  let previousDispatcher: Dispatcher;
+  let dispatcher: Agent;
 
   beforeEach(async () => {
     vi.mocked(audit).mockClear();
@@ -98,6 +103,7 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     });
     storageCalls = [];
     storageHosts = [];
+    storageEncodings = [];
     calls = [];
     upstream = createServer(async (req, res) => {
       if (req.url?.startsWith('/supportassist-archives/')) {
@@ -107,6 +113,7 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
           token: req.headers['x-auth-token'] as string,
         });
         storageHosts.push(req.headers.host!);
+        storageEncodings.push(req.headers['accept-encoding']);
         res.statusCode = storageStatus;
         if (storageStatus !== 200) return res.end('Storage error with sensitive details');
         if (oversizedIndex) return res.end(Buffer.alloc(5_000_001, 0x20));
@@ -220,6 +227,9 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     });
     upstream.listen(0, '127.0.0.1');
     await once(upstream, 'listening');
+    previousDispatcher = getGlobalDispatcher();
+    dispatcher = localDispatcher((upstream.address() as AddressInfo).port);
+    setGlobalDispatcher(dispatcher);
     const endpoint = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
     config = loadConfig({
       SUPPORT_ASSIST_ARCHIVE_URL: `https://cdn.{region}.example.invalid:${(upstream.address() as AddressInfo).port}/supportassist-archives/`,
@@ -255,14 +265,16 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     });
     registerSupportAssistRoutes(
       app,
+      config,
       {} as KeystoneClient,
       new IronicClient(config, { getWithBodyTimeoutMs: 200 }),
-      config,
     );
   });
 
   afterEach(async () => {
     await app?.close();
+    setGlobalDispatcher(previousDispatcher);
+    await dispatcher?.destroy();
     if (upstream?.listening)
       await new Promise<void>((resolve, reject) =>
         upstream.close((error) => (error ? reject(error) : resolve())),
@@ -297,6 +309,8 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     expect(response.headers['content-length']).toBe('8');
     expect(response.rawPayload).toEqual(Buffer.from([0x50, 0x4b, 0, 1, 2, 3, 4, 5]));
     expect(storageCalls.map((call) => call.path)).toEqual([`/supportassist-archives/${uuid}/${archive}`]);
+    // fetch would otherwise ask for, and silently decode, a compressed body that no longer matches its length.
+    expect(storageEncodings).toEqual(['identity']);
     expect(vi.mocked(audit).mock.calls.map(([, entry]) => entry.outcome)).toEqual(['requested', 'succeeded']);
   });
 

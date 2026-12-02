@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import { SupportAssistTaskSchema, supportAssistTaskPath, supportAssistTone } from '@nodedash/shared';
+import { useQueryClient } from '@tanstack/react-query';
 import { Play } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
@@ -32,6 +33,7 @@ import {
 import { Progress, Spinner } from '@/components/ui/misc';
 import type { useSupportAssist } from '@/features/node/use-support-assist';
 import { api } from '@/lib/api/endpoints';
+import { qk } from '@/lib/api/keys';
 import { ApiRequestError, errorMessage, isForbidden } from '@/lib/api/client';
 import { formatBytes, formatTimestamp } from '@/lib/format';
 import { ErrorPanel } from '../status';
@@ -39,7 +41,7 @@ import { ErrorPanel } from '../status';
 type Assist = ReturnType<typeof useSupportAssist>;
 
 export const SUPPORT_ASSIST_FORBIDDEN =
-  'Ironic denied vendor passthru on this node (baremetal:node:vendor_passthru). SupportAssist needs that permission, usually the admin role in the project that owns the node, or a system admin.';
+  'Ironic denied vendor passthru on this node (baremetal:node:vendor_passthru). SupportAssist needs that permission. Ironic’s default policy grants it only to system administrators; ask whoever runs Ironic here if your deployment grants it more widely.';
 
 /** Replaces Ironic's bare access-denied text with what the user needs. */
 export const assistError = (error: unknown): unknown =>
@@ -298,13 +300,7 @@ export function ArchivesCard({
                       {formatBytes(archive.size)}
                     </td>
                     <td>
-                      <a
-                        className="text-primary underline"
-                        href={api.supportAssistDownloadUrl(region, uuid, archive.name)}
-                        download
-                      >
-                        Download
-                      </a>
+                      <ArchiveDownloadLink href={api.supportAssistDownloadUrl(region, uuid, archive.name)} />
                     </td>
                   </tr>
                 ))}
@@ -324,6 +320,40 @@ export function ArchivesCard({
         )}
       </CardContent>
     </Card>
+  );
+}
+
+/**
+ * A native download streams the ZIP without buffering it in the page, but the browser saves whatever
+ * the server answers, so an expired session would be saved as a broken ZIP. Check the session first.
+ */
+function ArchiveDownloadLink({ href }: { href: string }) {
+  const queryClient = useQueryClient();
+  return (
+    <a
+      className="text-primary underline"
+      href={href}
+      download
+      onClick={(event) => {
+        const link = event.currentTarget;
+        if (link.dataset.sessionChecked) {
+          delete link.dataset.sessionChecked;
+          return;
+        }
+        event.preventDefault();
+        queryClient.fetchQuery({ queryKey: qk.session, queryFn: () => api.session(), staleTime: 0 }).then(
+          (session) => {
+            // Updating the session cache is enough: RequireAuth then sends the user to sign in.
+            if (!session.authenticated) return;
+            link.dataset.sessionChecked = 'true';
+            link.click();
+          },
+          (error) => toast.error('Could not start the download', { description: errorMessage(error) }),
+        );
+      }}
+    >
+      Download
+    </a>
   );
 }
 

@@ -4,13 +4,21 @@ Endpoints this UI depends on that **do not exist in upstream Ironic today**. Eac
 the Ironic side — as a vendor passthru, a new REST resource, or an extension of an existing one — before
 the corresponding feature works against a real deployment.
 
-The remaining mocked endpoints below are answered only by the mock backend
-(`packages/mock/src/backend.ts`) and the UI degrades to an explanatory empty state rather than an error.
+Endpoints marked `mocked` are answered only by the mock backend (`packages/mock/src/backend.ts`), and
+the UI degrades to an explanatory empty state rather than an error.
 
-**Status key:** `mocked` = contract designed, mock implements it, Ironic side not started.
+**Status key:**
+
+- `downstream` = exists only in a downstream Ironic build, not upstream; on upstream Ironic the driver does
+  not advertise the method and the UI hides the feature.
+- `mocked` = contract designed, mock implements it, Ironic side not started.
 
 | # | Endpoint | Purpose | Consumer | Status |
 | --- | --- | --- | --- | --- |
+| 1 | `GET /v1/nodes/{node}/vendor_passthru/support_assist_get_eula_status` | Read whether Dell's SupportAssist EULA is accepted | SupportAssist tab | downstream |
+| 2 | `POST /v1/nodes/{node}/vendor_passthru/support_assist_accept_eula` | Accept Dell's SupportAssist EULA | SupportAssist tab | downstream |
+| 3 | `POST /v1/nodes/{node}/vendor_passthru/support_assist_collect` | Start a SupportAssist collection | SupportAssist tab | downstream |
+| 3a | `GET /v1/nodes/{node}/vendor_passthru/get_job_status` (JSON body) | Poll a collection's Redfish task or Dell job | SupportAssist tab | downstream |
 | 4 | `GET /v1/nodes/{node}/logs` | List ramdisk/agent log archives the conductor collected | Logs tab | mocked |
 | 5 | `GET /v1/nodes/{node}/logs/{log_id}` | Fetch the content of one log archive | Logs tab | mocked |
 | 6 | `GET /v1/nodes/{node}/health` | Aggregated health: overall state plus BMC sensor readings | Health tab | mocked |
@@ -38,7 +46,7 @@ For contrast — these are real and need no Ironic work:
 
 ---
 
-## SupportAssist (downstream Ironic)
+## 1–3a. SupportAssist (downstream Ironic)
 
 SupportAssist uses the downstream `idrac` vendor interface, discovered per node through
 `vendor_passthru/methods`.

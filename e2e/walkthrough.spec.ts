@@ -670,7 +670,7 @@ test.describe('SupportAssist', () => {
     await openNodeMatching(page, uuid);
     await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
     await expect(page.getByText('You don’t have SupportAssist access on this node')).toBeVisible();
-    await expect(page.getByText(/usually the admin role in the project that owns the node/)).toBeVisible();
+    await expect(page.getByText(/default policy grants it only to system administrators/)).toBeVisible();
     await expect(page.getByRole('button', { name: 'Collect bundle' })).toHaveCount(0);
   });
   test('shows unconfigured archives as information while collection remains available', async ({ page }) => {
