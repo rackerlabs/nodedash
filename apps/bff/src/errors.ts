@@ -22,8 +22,14 @@ export class HttpError extends Error {
   readonly code: ApiErrorCode;
   readonly detail: string | null;
 
-  constructor(status: number, code: ApiErrorCode, message: string, detail?: string | null) {
-    super(message);
+  constructor(
+    status: number,
+    code: ApiErrorCode,
+    message: string,
+    detail?: string | null,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
     this.name = 'HttpError';
     this.status = status;
     this.code = code;
@@ -53,4 +59,23 @@ export function fromUpstream(status: number, message: string, detail?: string | 
   if (status === 409) return new HttpError(409, 'conflict', message, detail);
   if (status === 400) return new HttpError(400, 'bad_request', message, detail);
   return new HttpError(502, 'upstream_error', message, detail);
+}
+
+/** undici's codes for a connection, header or body wait that ran out. */
+const TIMEOUT_CODES = new Set(['UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+
+/**
+ * For a request that got no HTTP answer: refused, DNS, TLS, reset or timed out. fetch and undici throw
+ * then instead of returning a status, which would otherwise reach the user as an unexplained 500. fetch
+ * wraps the reason in `cause`; its code (ECONNREFUSED, ENOTFOUND, a TLS code) is safe to show and is
+ * what an operator needs. The original error stays as the cause, for the log.
+ */
+export function unreachable(service: string, error: unknown): HttpError {
+  if (error instanceof HttpError) return error;
+  const reason = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  const code = (reason as { code?: unknown } | null)?.code;
+  const detail = typeof code === 'string' ? code : null;
+  return TIMEOUT_CODES.has(detail ?? '')
+    ? new HttpError(504, 'upstream_error', `${service} did not respond in time.`, detail, { cause: error })
+    : new HttpError(502, 'upstream_error', `Could not reach ${service}.`, detail, { cause: error });
 }
