@@ -16,6 +16,7 @@ limitations under the License.
 
 import {
   SUPPORT_ASSIST_METHODS,
+  isSwitchDriver,
   type BiosSetting,
   type Domain,
   type FirmwareComponent,
@@ -531,6 +532,58 @@ export function buildFixtures(options: FixtureOptions): Fixtures {
     }
   }
 
+  // Top-of-rack switches enrolled under a switch driver. Appended last and drawn from
+  // their own generator, so adding them left every other fixture unchanged.
+  const switchRng = createRng(options.seed + 5);
+  for (let index = 0; index < Math.floor(options.nodeCount / NODES_PER_SWITCH); index += 1) {
+    // Leaves come in pairs, and each pair takes the next rack round the sites, so no two
+    // switches share a name the way Ironic would refuse.
+    const pair = Math.floor(index / 2);
+    const site = SITES[pair % SITES.length]!;
+    const rack = String(1 + Math.floor(pair / SITES.length)).padStart(2, '0');
+    const side = 1 + (index % 2);
+    const uuid = switchRng.uuid();
+    const serial = `FLM${serviceTag(switchRng, 8)}`;
+    const name = `${site}-r${rack}-leaf${side}`;
+    nodes.push({
+      uuid,
+      name,
+      // A switch driver has no power control and nothing deploys to it.
+      power_state: null,
+      target_power_state: null,
+      provision_state: 'manageable',
+      target_provision_state: null,
+      maintenance: false,
+      maintenance_reason: null,
+      instance_uuid: null,
+      instance_name: null,
+      instance_info: {},
+      last_error: null,
+      driver: 'cisco_nxos',
+      resource_class: null,
+      conductor_group: site,
+      traits: [],
+      console_enabled: false,
+      // Whichever project runs the racks it serves; switches are not confined to one.
+      owner: switchRng.pick(owners).id,
+      lessee: null,
+      description: `${SWITCH_MODEL.product} — ${site} rack ${rack}`,
+      properties: {},
+      driver_info: {
+        nxos_address: `https://${name}.${site}.example.invalid`,
+        nxos_username: 'admin',
+        // Ironic masks every *_password field in driver_info.
+        nxos_password: '******',
+      },
+      extra: { serial },
+      inspection_started_at: null,
+      inspection_finished_at: isoDaysAgo(switchRng, 30),
+      created_at: isoDaysAgo(switchRng, 720),
+      updated_at: isoDaysAgo(switchRng, 14),
+    });
+    inventory.set(uuid, buildSwitchInventory(switchRng, serial, `${name}.${site}.example.invalid`));
+  }
+
   const nodesByUuid = new Map(nodes.map((node) => [node.uuid, node]));
 
   return {
@@ -543,7 +596,8 @@ export function buildFixtures(options: FixtureOptions): Fixtures {
     firmware,
     supportAssistEula,
     pciDevices(uuid: string) {
-      if (!nodesByUuid.has(uuid)) return [];
+      const node = nodesByUuid.get(uuid);
+      if (!node || isSwitchDriver(node.driver)) return [];
       return buildPciDevices(createRng(options.seed + hashUuid(uuid) + 2), redfishInspected(uuid));
     },
     ports(uuid: string) {
@@ -782,6 +836,100 @@ function buildInventory(
   return { data, finishedAt: isoDaysAgo(rng, 90) };
 }
 
+/** One switch per this many servers, which is about one leaf pair for every few racks. */
+const NODES_PER_SWITCH = 40;
+
+const SWITCH_MODEL = {
+  manufacturer: 'Cisco Systems, Inc.',
+  product: 'C93180YC-FX3',
+  productId: 'N9K-C93180YC-FX3',
+  cpu: 'Intel(R) Xeon(R) CPU D-1526 @ 1.80GHz',
+};
+
+/**
+ * What a switch port can hold, as the switch reports it. Cisco-coded optics carry a
+ * Cisco product id as well; third-party cables do not.
+ */
+const TRANSCEIVERS: Record<'sfp' | 'qsfp', Array<{ type: string; vendor: string; ciscoPid?: string }>> = {
+  sfp: [
+    { type: 'SFP-H25GB-CU3M', vendor: 'Dell' },
+    { type: 'SFP-H25GB-CU2M', vendor: 'DELL EMC' },
+    { type: 'SFP-25G-SR-S', vendor: 'CISCO-FINISAR', ciscoPid: 'SFP-25G-SR-S' },
+    { type: '1000base-T', vendor: 'CISCO-METHODE', ciscoPid: 'GLC-TE' },
+  ],
+  qsfp: [
+    { type: 'QSFP-100G-SR1.2', vendor: 'CISCO-INNOLIGHT', ciscoPid: 'QSFP-100G-SR1.2' },
+    { type: 'QSFP-100G-PCC', vendor: 'Dell' },
+  ],
+};
+
+/**
+ * The inventory a switch driver stores: 48 SFP28 and 6 QSFP28 ports, some empty, and
+ * the chassis parts. No disks and no PCI devices, which is what the UI has to cope with.
+ */
+function buildSwitchInventory(rng: Rng, serial: string, hostname: string): NodeInventory {
+  const base = [0x02, rng.int(256), rng.int(256), rng.int(256), rng.int(256), 0];
+  const mac = (offset: number) =>
+    base
+      .map((octet, index) => (index === 5 ? offset & 0xff : index === 4 ? octet + (offset >> 8) : octet))
+      .map((octet) => (octet & 0xff).toString(16).padStart(2, '0'))
+      .join(':');
+  const interfaces = Array.from({ length: 54 }, (_, index) => {
+    const qsfp = index >= 48;
+    // A QSFP port is four lanes wide, so the switch spaces its MACs four apart.
+    const address = mac(1 + (qsfp ? 48 + (index - 48) * 4 : index));
+    const port = { name: `Ethernet1/${index + 1}`, mac_address: address };
+    if (!rng.bool(qsfp ? 0.7 : 0.4)) return port;
+    const optic = rng.pick(TRANSCEIVERS[qsfp ? 'qsfp' : 'sfp']);
+    return {
+      ...port,
+      transceiver: {
+        type: optic.type,
+        vendor: optic.vendor,
+        part_number: serviceTag(rng, 5),
+        revision: rng.pick(['A0', 'A2', '1C', '3.0']),
+        serial_number: serviceTag(rng, 11),
+        ...(optic.ciscoPid ? { cisco_product_id: optic.ciscoPid } : {}),
+      },
+    };
+  });
+  const part = (name: string, description: string, productId: string, withSerial = true) => ({
+    name,
+    description,
+    product_id: productId,
+    version_id: rng.pick(['V01', 'V04', 'V06']),
+    ...(withSerial ? { serial_number: `LIT${serviceTag(rng, 8)}` } : {}),
+  });
+  const chassisName = `Nexus9000 ${SWITCH_MODEL.product} Chassis`;
+  return {
+    inventory: {
+      interfaces,
+      system_vendor: {
+        manufacturer: SWITCH_MODEL.manufacturer,
+        product_name: SWITCH_MODEL.product,
+        serial_number: serial,
+      },
+      cpu: { model_name: SWITCH_MODEL.cpu, count: 8 },
+      memory: { total: 16703582208, physical_mb: 15929 },
+      chassis: { mac_address: mac(0), hostname },
+      components: [
+        { ...part('Chassis', chassisName, SWITCH_MODEL.productId), serial_number: serial },
+        {
+          ...part('Slot 1', '48x10/25G + 6x40/100G Ethernet Module', SWITCH_MODEL.productId),
+          serial_number: serial,
+        },
+        part('Power Supply 1', `${chassisName} Power Supply`, 'NXA-PAC-650W-PE'),
+        part('Power Supply 2', `${chassisName} Power Supply`, 'NXA-PAC-650W-PE'),
+        // Fan modules report no serial number.
+        ...[1, 2, 3, 4].map((fan) =>
+          part(`Fan ${fan}`, `${chassisName} Fan Module`, 'NXA-FAN-35CFM-PE', false),
+        ),
+      ],
+    },
+    plugin_data: {},
+  };
+}
+
 /**
  * Whether a node's stored inventory is in the shape current Redfish inspection writes
  * (CPU topology, Redfish class names, unprefixed ids) or the older one. A fleet has both
@@ -855,7 +1003,8 @@ function buildFirmware(rng: Rng, hardware: { manufacturer: string; product: stri
  * sometimes bonded into a portgroup, as they would be for a LAG.
  */
 function buildPorts(rng: Rng, node: IronicNode): IronicPort[] {
-  if (node.provision_state === 'enroll') return [];
+  // A switch is the far end of other nodes' ports and has none of its own.
+  if (node.provision_state === 'enroll' || isSwitchDriver(node.driver)) return [];
 
   const site = node.conductor_group ?? 'north1';
   const rack = String((node.extra as { rack?: string } | null)?.rack ?? `${site}-r01`);

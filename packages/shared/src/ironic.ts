@@ -173,6 +173,27 @@ export const InventoryInterfaceSchema = z.looseObject({
   pxe_enabled: z.boolean().nullish(),
   vendor: z.string().nullish(),
   product: z.string().nullish(),
+  /** The optic or cable in a switch port, as a switch driver reports it; absent on an empty port. */
+  transceiver: z
+    .looseObject({
+      type: z.string().nullish(),
+      vendor: z.string().nullish(),
+      part_number: z.string().nullish(),
+      revision: z.string().nullish(),
+      serial_number: z.string().nullish(),
+      /** Only on Cisco-coded optics. */
+      cisco_product_id: z.string().nullish(),
+    })
+    .nullish(),
+});
+
+/** A field-replaceable part of a switch chassis: slot, power supply or fan. */
+export const InventoryComponentSchema = z.looseObject({
+  name: z.string().nullish(),
+  description: z.string().nullish(),
+  product_id: z.string().nullish(),
+  version_id: z.string().nullish(),
+  serial_number: z.string().nullish(),
 });
 
 /**
@@ -216,6 +237,8 @@ export const InventorySchema = z.looseObject({
   disks: z.array(InventoryDiskSchema).nullish(),
   interfaces: z.array(InventoryInterfaceSchema).nullish(),
   pci_devices: z.array(PciDeviceSchema).nullish(),
+  /** Reported by switch drivers. */
+  components: z.array(InventoryComponentSchema).nullish(),
   system_vendor: z
     .looseObject({
       product_name: z.string().nullish(),

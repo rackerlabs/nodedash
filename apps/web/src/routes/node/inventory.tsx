@@ -16,6 +16,8 @@ limitations under the License.
 
 import { useQuery } from '@tanstack/react-query';
 import {
+  interfaceSortKey,
+  inventoryLayout,
   isPciBridge,
   lldpByMac,
   lldpMismatch,
@@ -26,10 +28,20 @@ import {
   toPortRow,
   type PortLldp,
 } from '@nodedash/shared';
-import { useMemo } from 'react';
-import { CircuitBoard, Cpu, HardDrive, MemoryStick, Network, RefreshCw, ScanSearch } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import {
+  Boxes,
+  CircuitBoard,
+  Cpu,
+  HardDrive,
+  MemoryStick,
+  Network,
+  RefreshCw,
+  ScanSearch,
+} from 'lucide-react';
 import { DataTable, type DataColumn } from '@/components/data-table';
 import { JsonViewer } from '@/components/json-viewer';
+import { SegmentedFilter } from '@/components/segmented-filter';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -52,6 +64,12 @@ type Interface = NonNullable<
 >[number];
 /** An interface plus what its switch reported over LLDP, and whether that disagrees with Ironic's port. */
 type NicRow = Interface & { lldp: PortLldp | null; lldpMismatch: boolean };
+type Component = NonNullable<
+  NonNullable<ReturnType<typeof useInventory>['data']>['inventory']['components']
+>[number];
+
+const PORT_FILTERS = ['all', 'fitted', 'empty'] as const;
+type PortFilter = (typeof PORT_FILTERS)[number];
 
 /**
  * Every table row is its own grid sized to its content, so one long name widens that
@@ -88,13 +106,21 @@ export function NodeInventoryPage() {
   const query = useInventory(node.uuid);
   // Only for comparison: the configured switch and port live on the Ironic port, matched by MAC.
   // Nodes without ports, or an Ironic that refuses, simply get no highlight.
+  // The driver decides the shape: a switch reports ports with optics and chassis parts, not disks or PCI.
+  const layout = inventoryLayout(node.driver);
   const ports = useQuery({
     queryKey: qk.ports(region, node.uuid),
     queryFn: () => api.ports(region, node.uuid),
     staleTime: 60_000,
     retry: false,
+    // A switch has no Ironic ports of its own and its view shows no LLDP to compare.
+    enabled: layout.interfaces === 'host',
   });
-  const pciIds = usePciIds();
+  // The tab stays mounted when moving between nodes, so a filter belongs to the node it was set on.
+  const [portFilterFor, setPortFilterFor] = useState<{ uuid: string; filter: PortFilter } | null>(null);
+  const portFilter = portFilterFor?.uuid === node.uuid ? portFilterFor.filter : 'all';
+  const setPortFilter = (filter: PortFilter) => setPortFilterFor({ uuid: node.uuid, filter });
+  const pciIds = usePciIds({ enabled: layout.pciDevices });
   const now = useNow(30_000);
   const pciDevices = query.data?.inventory.pci_devices;
   const { pciRows, bridgeCount } = useMemo(() => {
@@ -213,6 +239,7 @@ export function NodeInventoryPage() {
       header: 'Interface',
       width: '15rem',
       value: (nic) => nic.name ?? '',
+      sortValue: (nic) => interfaceSortKey(nic.name),
       render: (nic) => <span className="font-mono text-[12px]">{nic.name ?? '—'}</span>,
     },
     {
@@ -282,6 +309,141 @@ export function NodeInventoryPage() {
         ),
     },
   ];
+
+  const mono = (text: string | null | undefined) =>
+    text ? (
+      <span className="font-mono text-[12px]">{text}</span>
+    ) : (
+      <span className="text-muted-foreground">—</span>
+    );
+
+  const switchPortColumns: Array<DataColumn<Interface>> = [
+    {
+      id: 'name',
+      header: 'Port',
+      width: '9rem',
+      value: (port) => port.name ?? '',
+      sortValue: (port) => interfaceSortKey(port.name),
+      render: (port) => mono(port.name),
+    },
+    {
+      id: 'mac',
+      header: 'MAC',
+      width: '11rem',
+      value: (port) => port.mac_address ?? '',
+      render: (port) => mono(port.mac_address),
+    },
+    {
+      id: 'type',
+      header: 'Transceiver',
+      width: 'minmax(11rem, 1fr)',
+      className: CLIP,
+      // Matches what the cell shows, so searching "empty" finds the free ports.
+      value: (port) => (port.transceiver ? (port.transceiver.type ?? '') : 'Empty'),
+      render: (port) =>
+        port.transceiver ? (
+          <span className="block truncate font-mono text-[12px]" title={port.transceiver.type ?? undefined}>
+            {port.transceiver.type ?? '—'}
+          </span>
+        ) : (
+          <span className="text-muted-foreground">Empty</span>
+        ),
+    },
+    {
+      id: 'vendor',
+      header: 'Vendor',
+      width: 'minmax(10rem, 1fr)',
+      className: CLIP,
+      value: (port) => port.transceiver?.vendor ?? '',
+      render: (port) =>
+        port.transceiver?.vendor ? (
+          <span className="block truncate" title={port.transceiver.vendor}>
+            {port.transceiver.vendor}
+          </span>
+        ) : (
+          <span className="text-muted-foreground">—</span>
+        ),
+    },
+    {
+      id: 'ciscoPid',
+      header: 'Cisco PID',
+      width: '10rem',
+      value: (port) => port.transceiver?.cisco_product_id ?? '',
+      render: (port) => mono(port.transceiver?.cisco_product_id),
+    },
+    {
+      id: 'partNumber',
+      header: 'Part number',
+      width: '10rem',
+      value: (port) => port.transceiver?.part_number ?? '',
+      render: (port) => mono(port.transceiver?.part_number),
+    },
+    {
+      id: 'revision',
+      header: 'Rev',
+      width: '5rem',
+      value: (port) => port.transceiver?.revision ?? '',
+      render: (port) => mono(port.transceiver?.revision),
+    },
+    {
+      id: 'serial',
+      header: 'Serial',
+      width: '11rem',
+      value: (port) => port.transceiver?.serial_number ?? '',
+      render: (port) => mono(port.transceiver?.serial_number),
+    },
+  ];
+
+  const componentColumns: Array<DataColumn<Component>> = [
+    {
+      id: 'name',
+      header: 'Name',
+      width: '10rem',
+      value: (part) => part.name ?? '',
+      sortValue: (part) => interfaceSortKey(part.name),
+      render: (part) => part.name ?? '—',
+    },
+    {
+      id: 'description',
+      header: 'Description',
+      width: 'minmax(18rem, 2fr)',
+      className: CLIP,
+      value: (part) => part.description ?? '',
+      render: (part) => (
+        <span className="block truncate" title={part.description ?? undefined}>
+          {part.description ?? '—'}
+        </span>
+      ),
+    },
+    {
+      id: 'productId',
+      header: 'Product ID',
+      width: 'minmax(11rem, 1fr)',
+      value: (part) => part.product_id ?? '',
+      render: (part) => mono(part.product_id),
+    },
+    {
+      id: 'version',
+      header: 'Version',
+      width: '6rem',
+      value: (part) => part.version_id ?? '',
+      render: (part) => mono(part.version_id),
+    },
+    {
+      id: 'serial',
+      header: 'Serial',
+      width: '11rem',
+      value: (part) => part.serial_number ?? '',
+      render: (part) => mono(part.serial_number),
+    },
+  ];
+
+  const switchPorts = inventory.interfaces ?? [];
+  const fittedCount = switchPorts.filter((port) => port.transceiver).length;
+  const shownPorts =
+    portFilter === 'all'
+      ? switchPorts
+      : switchPorts.filter((port) => Boolean(port.transceiver) === (portFilter === 'fitted'));
 
   const pciColumns: Array<DataColumn<PciRow>> = [
     {
@@ -442,58 +604,106 @@ export function NodeInventoryPage() {
         </Card>
       </div>
 
-      <section className="space-y-2">
-        <h2 className="flex items-center gap-2 text-sm font-semibold">
-          <HardDrive className="size-4 text-muted-foreground" />
-          Disks
-        </h2>
-        <DataTable
-          rows={disks}
-          columns={diskColumns}
-          getRowId={(disk, index) => disk.name ?? String(index)}
-          ariaLabel="Disks"
-          searchPlaceholder="Filter disks…"
-          initialSort={{ columnId: 'name' }}
-          emptyTitle="No disks reported"
-        />
-      </section>
+      {layout.disks ? (
+        <section className="space-y-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <HardDrive className="size-4 text-muted-foreground" />
+            Disks
+          </h2>
+          <DataTable
+            rows={disks}
+            columns={diskColumns}
+            getRowId={(disk, index) => disk.name ?? String(index)}
+            ariaLabel="Disks"
+            searchPlaceholder="Filter disks…"
+            initialSort={{ columnId: 'name' }}
+            emptyTitle="No disks reported"
+          />
+        </section>
+      ) : null}
 
       <section className="space-y-2">
         <h2 className="flex items-center gap-2 text-sm font-semibold">
           <Network className="size-4 text-muted-foreground" />
           Network interfaces
-        </h2>
-        <DataTable
-          rows={nics}
-          columns={interfaceColumns}
-          getRowId={(nic, index) => nic.mac_address ?? String(index)}
-          ariaLabel="Network interfaces"
-          searchPlaceholder="Filter interfaces…"
-          initialSort={{ columnId: 'name' }}
-          emptyTitle="No interfaces reported"
-        />
-      </section>
-
-      <section className="space-y-2">
-        <h2 className="flex items-center gap-2 text-sm font-semibold">
-          <CircuitBoard className="size-4 text-muted-foreground" />
-          PCI devices
-          {bridgeCount > 0 ? (
+          {layout.interfaces === 'switch' && switchPorts.length > 0 ? (
             <span className="text-xs font-normal text-muted-foreground">
-              {bridgeCount} {bridgeCount === 1 ? 'bridge' : 'bridges'} hidden
+              {fittedCount} of {switchPorts.length} ports have a transceiver
             </span>
           ) : null}
         </h2>
-        <DataTable
-          rows={pciRows}
-          columns={pciColumns}
-          getRowId={(row) => row.key}
-          ariaLabel="PCI devices"
-          searchPlaceholder="Filter PCI devices…"
-          initialSort={{ columnId: 'class' }}
-          emptyTitle="No PCI devices reported"
-        />
+        {layout.interfaces === 'switch' ? (
+          <DataTable
+            rows={shownPorts}
+            columns={switchPortColumns}
+            getRowId={(port, index) => port.name ?? port.mac_address ?? String(index)}
+            ariaLabel="Network interfaces"
+            searchPlaceholder="Filter ports…"
+            initialSort={{ columnId: 'name' }}
+            toolbarExtra={
+              <SegmentedFilter
+                label="Ports to show"
+                options={PORT_FILTERS}
+                value={portFilter}
+                onChange={setPortFilter}
+              />
+            }
+            emptyTitle={portFilter === 'all' ? 'No ports reported' : `No ${portFilter} ports`}
+          />
+        ) : (
+          <DataTable
+            rows={nics}
+            columns={interfaceColumns}
+            getRowId={(nic, index) => nic.mac_address ?? String(index)}
+            ariaLabel="Network interfaces"
+            searchPlaceholder="Filter interfaces…"
+            initialSort={{ columnId: 'name' }}
+            emptyTitle="No interfaces reported"
+          />
+        )}
       </section>
+
+      {layout.components ? (
+        <section className="space-y-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <Boxes className="size-4 text-muted-foreground" />
+            Components
+          </h2>
+          {/* No initial sort: the switch lists chassis, slots, power and fans in an order worth keeping. */}
+          <DataTable
+            rows={inventory.components ?? []}
+            columns={componentColumns}
+            // Nothing promises names are unique; a chassis can list several identical parts.
+            getRowId={(part, index) => `${index}:${part.name ?? ''}`}
+            ariaLabel="Components"
+            searchPlaceholder="Filter components…"
+            emptyTitle="No components reported"
+          />
+        </section>
+      ) : null}
+
+      {layout.pciDevices ? (
+        <section className="space-y-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <CircuitBoard className="size-4 text-muted-foreground" />
+            PCI devices
+            {bridgeCount > 0 ? (
+              <span className="text-xs font-normal text-muted-foreground">
+                {bridgeCount} {bridgeCount === 1 ? 'bridge' : 'bridges'} hidden
+              </span>
+            ) : null}
+          </h2>
+          <DataTable
+            rows={pciRows}
+            columns={pciColumns}
+            getRowId={(row) => row.key}
+            ariaLabel="PCI devices"
+            searchPlaceholder="Filter PCI devices…"
+            initialSort={{ columnId: 'class' }}
+            emptyTitle="No PCI devices reported"
+          />
+        </section>
+      ) : null}
 
       <section className="space-y-2">
         <div className="flex items-center justify-between gap-2">

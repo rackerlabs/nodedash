@@ -22,9 +22,10 @@ import { parsePciIds } from '@nodedash/shared';
  * imported on demand (its own chunk) rather than shipped with the app, and only
  * the Inventory tab asks for it. Until it arrives, devices show their raw ids.
  */
-export function usePciIds() {
+export function usePciIds(options: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: ['pci-ids'],
+    enabled: options.enabled ?? true,
     queryFn: async () => parsePciIds((await import('@/data/pci.ids?raw')).default),
     staleTime: Infinity,
     gcTime: Infinity,
