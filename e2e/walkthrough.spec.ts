@@ -370,7 +370,8 @@ test.describe('node detail', () => {
       const backend = window.__mockBackend!;
       const scope = backend.getSession().scope!.projectId;
       const node = backend.fixtures.nodes.find((candidate) => {
-        if (candidate.owner !== scope) return false;
+        // Switches have their own inventory layout, covered on its own below.
+        if (candidate.owner !== scope || candidate.driver === 'cisco_nxos') return false;
         const stored = backend.fixtures.inventory.get(candidate.uuid);
         if (!stored) return wanted === 'none';
         if (wanted === 'none') return false;
@@ -414,6 +415,45 @@ test.describe('node detail', () => {
       await expect(page.getByText(/\d+ bridges hidden/)).toBeVisible();
     });
   }
+
+  test('shows a switch its ports with transceivers and its parts, not disks or PCI devices', async ({
+    page,
+  }) => {
+    await signIn(page);
+    // Switches can sit in any owner project, so scope to whichever holds the first one.
+    const target = await page.evaluate(() => {
+      const backend = window.__mockBackend!;
+      const node = backend.fixtures.nodes.find((candidate) => candidate.driver === 'cisco_nxos');
+      if (!node) throw new Error('no switch in the fleet');
+      const owner = backend.fixtures.projects.find((project) => project.id === node.owner)!;
+      return { uuid: node.uuid, project: owner.name };
+    });
+    await chooseProject(page, target.project);
+    await page.goto(`/nodes/lab-1/${target.uuid}/inventory`);
+
+    const ports = page.getByRole('table', { name: 'Network interfaces' });
+    await expect(ports.getByRole('columnheader', { name: 'Transceiver' })).toBeVisible();
+    await expect(ports.getByRole('columnheader', { name: 'LLDP switch' })).toHaveCount(0);
+    await expect(page.getByText(/^\d+ of 54 ports have a transceiver$/)).toBeVisible();
+    // Port numbers sort by value, not as text.
+    const names = await ports.locator('[role="cell"][aria-colindex="1"]').allInnerTexts();
+    expect(names.slice(0, 3)).toEqual(['Ethernet1/1', 'Ethernet1/2', 'Ethernet1/3']);
+    // Sorting uses a padded key, but search still matches the name as written.
+    await page.getByLabel('Filter ports…').fill('Ethernet1/5');
+    await expect(ports.locator('[role="cell"][aria-colindex="1"]').first()).toHaveText('Ethernet1/5');
+    await page.getByLabel('Filter ports…').fill('');
+
+    await page.getByRole('group', { name: 'Ports to show' }).getByRole('button', { name: 'empty' }).click();
+    const types = await ports.locator('[role="cell"][aria-colindex="3"]').allInnerTexts();
+    expect(types.length).toBeGreaterThan(0);
+    for (const type of types) expect(type).toBe('Empty');
+
+    const parts = page.getByRole('table', { name: 'Components' });
+    await expect(parts.getByText('Chassis', { exact: true })).toBeVisible();
+    await expect(parts.getByText('NXA-PAC-650W-PE').first()).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Disks' })).toHaveCount(0);
+    await expect(page.getByRole('table', { name: 'PCI devices' })).toHaveCount(0);
+  });
 
   test('a node never inspected says so, with no collection time', async ({ page }) => {
     await signIn(page);

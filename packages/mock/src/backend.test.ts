@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 import { describe, expect, it } from 'vitest';
-import { isPciBridge, NodeInventorySchema, pciClassLabel } from '@nodedash/shared';
+import { isPciBridge, isSwitchDriver, NodeInventorySchema, pciClassLabel } from '@nodedash/shared';
 import { createMockBackend, MockApiError } from './backend.ts';
 import { findScenario } from './scenarios.ts';
 
@@ -347,9 +347,38 @@ describe('mock fixtures: inspection data', () => {
     }
   });
 
+  it('serves a switch the ports it stored, untouched by the server LLDP and PCI additions', () => {
+    const scenario = { ...findScenario('default'), latencyMs: 0 };
+    const backend = createMockBackend({ scenario });
+    backend.login('corp-sso');
+    const switches = backend.fixtures.nodes.filter((node) => isSwitchDriver(node.driver));
+    expect(switches.length).toBeGreaterThan(0);
+
+    for (const node of switches) {
+      backend.setScope(node.owner!);
+      const served = NodeInventorySchema.parse(backend.getInventory(node.uuid));
+      expect(served).toEqual(backend.fixtures.inventory.get(node.uuid));
+      // The UI's fitted and empty filters both need something to show.
+      const fitted = served.inventory.interfaces!.filter((port) => port.transceiver).length;
+      expect(fitted).toBeGreaterThan(0);
+      expect(fitted).toBeLessThan(served.inventory.interfaces!.length);
+    }
+  });
+
+  it('never gives two switches the same name', () => {
+    const backend = createMockBackend({ scenario: { ...findScenario('large'), latencyMs: 0 } });
+    const names = backend.fixtures.nodes
+      .filter((node) => isSwitchDriver(node.driver))
+      .map((node) => node.name);
+    expect(names.length).toBeGreaterThan(100);
+    expect(new Set(names).size).toBe(names.length);
+  });
+
   it('serves both the older and the current Redfish inventory shapes', () => {
     const { backend, nodes } = setup();
-    const inspected = nodes.filter((node) => backend.fixtures.inventory.has(node.uuid));
+    const inspected = nodes.filter(
+      (node) => backend.fixtures.inventory.has(node.uuid) && !isSwitchDriver(node.driver),
+    );
     const served = inspected.map((node) => NodeInventorySchema.parse(backend.getInventory(node.uuid)));
     const current = served.filter((data) => data.inventory.cpu?.socket_count != null);
     const older = served.filter((data) => data.inventory.cpu?.socket_count == null);
@@ -618,8 +647,10 @@ describe('mock backend: domains, ownership and leases', () => {
 
     let dell = 0;
     let other = 0;
-    // Children are DPU-style add-ons, not hosts, so carry no hardware model trait.
-    for (const node of backend.fixtures.nodes.filter((node) => !node.parent_node)) {
+    // Children are DPU-style add-ons, not hosts, so carry no hardware model trait. Switches
+    // can sit in either owner project.
+    const hosts = backend.fixtures.nodes.filter((node) => !node.parent_node && !isSwitchDriver(node.driver));
+    for (const node of hosts) {
       const isDell = (node.traits ?? []).some((trait) => trait.startsWith('CUSTOM_DELL_'));
       const owner = byId.get(node.owner!)!.name;
       if (isDell) {
@@ -636,7 +667,9 @@ describe('mock backend: domains, ownership and leases', () => {
 
   it('never gives a node another vendor’s model trait', () => {
     const { backend } = setupWithClock();
-    for (const node of backend.fixtures.nodes.filter((node) => !node.parent_node)) {
+    // Children are DPU-style add-ons and switches carry no traits, so neither has a model trait.
+    const hosts = backend.fixtures.nodes.filter((node) => !node.parent_node && !isSwitchDriver(node.driver));
+    for (const node of hosts) {
       const models = (node.traits ?? []).filter(
         (trait) =>
           trait.startsWith('CUSTOM_DELL_') ||

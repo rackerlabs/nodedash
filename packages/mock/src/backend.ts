@@ -19,6 +19,7 @@ import {
   DEFAULT_BRANDING,
   buildCapabilityReport,
   canRunServiceSteps,
+  isSwitchDriver,
   resolveInstanceName,
   runbookMatchesNode,
   supportsSupportAssist,
@@ -528,6 +529,8 @@ export function createMockBackend(options: MockBackendOptions): MockBackend {
           'No introspection data stored for this node. Run inspection to collect inventory.',
         );
       }
+      // A switch driver stores its own interfaces, with no LLDP or PCI data to add.
+      if (isSwitchDriver(node.driver)) return inventory;
       const withLldp = withPortLldp(inventory, fixtures.ports(node.uuid));
       return {
         ...withLldp,

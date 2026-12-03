@@ -27,6 +27,8 @@ export interface DataColumn<T> {
   render: (row: T) => ReactNode;
   /** Value used for sorting and search; omit to make the column inert. */
   value?: (row: T) => string | number | null | undefined;
+  /** Sorts by this instead of `value`, when what reads right and what orders right differ. */
+  sortValue?: (row: T) => string | number | null | undefined;
   width?: string;
   className?: string;
 }
@@ -76,10 +78,11 @@ export function DataTable<T>({
     }
     if (sort) {
       const column = columns.find((candidate) => candidate.id === sort.columnId);
-      if (column?.value) {
+      const key = column?.sortValue ?? column?.value;
+      if (key) {
         result.sort((a, b) => {
-          const left = column.value!(a);
-          const right = column.value!(b);
+          const left = key(a);
+          const right = key(b);
           if (typeof left === 'number' && typeof right === 'number') {
             return sort.desc ? right - left : left - right;
           }
