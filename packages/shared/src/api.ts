@@ -109,6 +109,12 @@ export const ScopeOptionsSchema = z.object({
 });
 export type ScopeOptions = z.infer<typeof ScopeOptionsSchema>;
 
+/** Every project the user holds a role on, by id and name, for labelling ids Ironic returns. */
+export const ProjectNamesSchema = z.object({
+  projects: z.array(z.object({ id: z.string(), name: z.string() })),
+});
+export type ProjectNames = z.infer<typeof ProjectNamesSchema>;
+
 export const LocateResultSchema = z.object({
   found: z.boolean(),
   scope: ScopeSchema.nullish(),

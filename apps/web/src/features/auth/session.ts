@@ -51,6 +51,17 @@ export function useRegions(enabled = true) {
   });
 }
 
+/** Project names by id, for labelling the owner and lessee ids a node carries. */
+export function useProjectNames() {
+  return useQuery({
+    queryKey: qk.projectNames,
+    queryFn: () => api.projectNames(),
+    select: (result) => new Map(result.projects.map((project) => [project.id, project.name])),
+    // Renames are rare, and a missing name only leaves the bare id showing.
+    staleTime: 10 * 60_000,
+  });
+}
+
 export function useLogin() {
   const queryClient = useQueryClient();
   return useMutation({

@@ -22,7 +22,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Field } from '@/components/ui/misc';
-import { useSession } from '@/features/auth/session';
+import { useProjectNames, useSession } from '@/features/auth/session';
 import { ExtraFieldsDialog } from '@/features/node/extra-dialog';
 import { formatTimestamp } from '@/lib/format';
 import { useNodeContext } from './context';
@@ -200,21 +200,20 @@ function RecordFields({ record }: { record: Record<string, unknown> }) {
 }
 
 /**
- * A project id, marked when it is the project currently in scope. Owner and lessee
- * both grant access in Ironic but not the same rights, so which one you are is
- * worth knowing before you try to change something.
+ * A project id with its name beside it, so owner and lessee read the same whichever
+ * project you are scoped to. Ids the user holds no role on cannot be named and stay bare.
  */
 function ProjectRef({ projectId }: { projectId: string | null | undefined }) {
-  const session = useSession();
-  const scope = session.data?.scope ?? null;
+  const names = useProjectNames();
 
   if (!projectId) return <>—</>;
-  if (scope?.projectId !== projectId) return <>{projectId}</>;
+  const name = names.data?.get(projectId);
+  if (!name) return <>{projectId}</>;
 
   return (
     <span className="flex flex-wrap items-center gap-1.5">
       {projectId}
-      <Badge tone="outline">{scope.projectName}</Badge>
+      <Badge tone="outline">{name}</Badge>
     </span>
   );
 }

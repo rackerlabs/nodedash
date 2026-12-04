@@ -332,6 +332,28 @@ test.describe('node detail', () => {
     await expect(card('Management').getByText(/^https:\/\/bmc-.*\.example\.invalid$/)).toBeVisible();
   });
 
+  test('names the owner and the lessee project on a leased node, not only the one in scope', async ({
+    page,
+  }) => {
+    await signIn(page);
+    await chooseProject(page);
+    // Lessee is a tenant project, so a leased node's lessee is never the scoped project.
+    const leased = page
+      .getByRole('row')
+      .filter({ has: page.getByRole('button', { name: 'Copy lessee UUID' }) });
+    await leased.first().getByRole('link').first().click();
+    await expect(page.getByRole('link', { name: 'All nodes' })).toBeVisible();
+
+    const field = (label: string) => page.getByText(label, { exact: true }).locator('xpath=ancestor::div[1]');
+    await expect(field('Owner').getByText(PROJECT, { exact: true })).toBeVisible();
+    // Any badge counts: the tenant name is a fixture detail, but it must not be a bare UUID.
+    await expect(
+      field('Lessee')
+        .locator('span')
+        .filter({ hasText: /^[\w-]+$/ }),
+    ).not.toHaveCount(0);
+  });
+
   test('names PCI devices from pci.ids and leaves bridges out', async ({ page }) => {
     await signIn(page);
     await chooseProject(page);

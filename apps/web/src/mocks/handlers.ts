@@ -141,6 +141,7 @@ export const handlers = [
       { read: true },
     );
   }),
+  http.get('/api/projects/names', () => respond(() => backend.getProjectNames(), { read: true })),
   http.put('/api/scope', async ({ request }) => {
     const { projectId } = await body<{ projectId: string }>(request);
     return respond(() => backend.setScope(projectId));
