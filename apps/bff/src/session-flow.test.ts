@@ -287,6 +287,17 @@ describe('encrypted session cookie', () => {
     expect(scopedMints).toBe(1);
   });
 
+  it('lists the name of every project the user can reach, and refuses a signed-out caller', async () => {
+    const app = await server();
+    const jar = new Jar();
+    expect((await call(app, jar, 'GET', '/api/projects/names')).statusCode).toBe(401);
+
+    await signIn(app, jar);
+    const names = await call(app, jar, 'GET', '/api/projects/names');
+    expect(names.statusCode).toBe(200);
+    expect(names.json()).toEqual({ projects: [{ id: 'p1', name: 'baremetal' }] });
+  });
+
   it('takes Ironic from the catalog of the region in the URL and reuses the scoped token', async () => {
     const app = await server();
     const jar = new Jar();

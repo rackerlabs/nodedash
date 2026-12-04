@@ -37,6 +37,15 @@ describe('mock backend: authentication and scope', () => {
     expect(() => backend.listNodes({})).toThrowError(/Select a domain and project/);
   });
 
+  it('names every project, and only once signed in', () => {
+    const backend = createMockBackend({ scenario: { ...findScenario('default'), latencyMs: 0 } });
+    expect(() => backend.getProjectNames()).toThrowError(/Sign in/);
+    backend.login('corp-sso');
+    const { projects } = backend.getProjectNames();
+    expect(projects).toHaveLength(backend.fixtures.projects.length);
+    expect(projects[0]).toEqual({ id: expect.any(String), name: expect.any(String) });
+  });
+
   it('refuses sign-in when the scenario has Keystone reject the token', () => {
     const backend = createMockBackend({ scenario: { ...findScenario('sign-in-fails'), latencyMs: 0 } });
     expect(() => backend.login('corp-sso')).toThrowError(MockApiError);

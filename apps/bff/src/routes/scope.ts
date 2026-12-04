@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import type { RegionList, ScopeOptions } from '@nodedash/shared';
+import type { ProjectNames, RegionList, ScopeOptions } from '@nodedash/shared';
 import type { FastifyInstance } from 'fastify';
 import { audit } from '../audit.ts';
 import type { Config } from '../config.ts';
@@ -63,6 +63,15 @@ export function registerScopeRoutes(app: FastifyInstance, config: Config, keysto
       };
     },
   );
+
+  // Unlike /api/scope/options this is neither filtered nor truncated: it labels ids
+  // on nodes, so a project missing from it would show as a bare UUID. Like that
+  // route it is fetched on every call, since the BFF keeps no per-user cache.
+  app.get('/api/projects/names', async (request): Promise<ProjectNames> => {
+    const auth = requireAuth(request);
+    const projects = await keystone.listProjects(auth.unscopedToken);
+    return { projects: projects.map((project) => ({ id: project.id, name: project.name })) };
+  });
 
   app.put<{ Body: { projectId?: string } }>('/api/scope', async (request) => {
     const auth = requireAuth(request);

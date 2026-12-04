@@ -40,6 +40,7 @@ import {
   type NodeLogArchiveList,
   type NodeLogContent,
   type Scope,
+  type ProjectNames,
   type ScopeOptions,
   type RegionList,
   type Session,
@@ -125,6 +126,7 @@ export interface MockBackend {
   /** Refuses a region the fixtures have no Ironic in, the way the real BFF does. */
   assertRegion(region: string): void;
   getScopeOptions(query: { search?: string; domainId?: string; limit?: number }): ScopeOptions;
+  getProjectNames(): ProjectNames;
   setScope(projectId: string): Session;
   clearScope(): Session;
   listNodes(query: { limit?: number; marker?: string }): { nodes: IronicNode[]; next: string | null };
@@ -419,6 +421,12 @@ export function createMockBackend(options: MockBackendOptions): MockBackend {
         projects: truncated ? projects.slice(0, limit) : projects,
         truncated,
       };
+    },
+
+    getProjectNames() {
+      requireAuth();
+      // Every fixture project, as getScopeOptions has it: the mock user holds a role on all of them.
+      return { projects: fixtures.projects.map((project) => ({ id: project.id, name: project.name })) };
     },
 
     setScope(projectId: string) {

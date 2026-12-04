@@ -21,6 +21,7 @@ export const qk = {
   capabilities: (region: string, projectId: string | null) => ['capabilities', region, projectId] as const,
   regions: ['regions'] as const,
   scopeOptions: (search: string, domainId: string | null) => ['scope-options', search, domainId] as const,
+  projectNames: ['project-names'] as const,
   nodes: (region: string, projectId: string | null) => ['nodes', region, projectId] as const,
   node: (region: string, uuid: string) => ['node', region, uuid] as const,
   inventory: (region: string, uuid: string) => ['node', region, uuid, 'inventory'] as const,
