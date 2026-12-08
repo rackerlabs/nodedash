@@ -21,12 +21,14 @@ export type MaintenanceFilter = 'all' | 'only' | 'exclude';
 export interface NodeFilters {
   search: string;
   provisionStates: string[];
+  resourceClasses: string[];
   maintenance: MaintenanceFilter;
 }
 
 export const EMPTY_FILTERS: NodeFilters = {
   search: '',
   provisionStates: [],
+  resourceClasses: [],
   maintenance: 'all',
 };
 
@@ -48,12 +50,26 @@ function matchesSearch(row: NodeRow, needle: string): boolean {
   return haystacks.some((value) => value?.toLowerCase().includes(needle));
 }
 
+/** Key a node's provision state is counted and filtered under, so a null state is selectable. */
+export function provisionStateKey(row: NodeRow): string {
+  return row.provisionState ?? 'unknown';
+}
+
+/** Nodes without a resource class are grouped under the empty string, labelled in the menu. */
+export const NO_RESOURCE_CLASS = '';
+
+export function resourceClassKey(row: NodeRow): string {
+  return row.resourceClass || NO_RESOURCE_CLASS;
+}
+
 export function applyNodeFilters(rows: readonly NodeRow[], filters: NodeFilters): NodeRow[] {
   const needle = filters.search.trim().toLowerCase();
   const states = new Set(filters.provisionStates);
+  const classes = new Set(filters.resourceClasses);
   return rows.filter((row) => {
     if (!matchesSearch(row, needle)) return false;
-    if (states.size > 0 && !states.has(row.provisionState ?? '')) return false;
+    if (states.size > 0 && !states.has(provisionStateKey(row))) return false;
+    if (classes.size > 0 && !classes.has(resourceClassKey(row))) return false;
     if (filters.maintenance === 'only' && !row.maintenance) return false;
     if (filters.maintenance === 'exclude' && row.maintenance) return false;
     return true;
@@ -64,18 +80,33 @@ export function countActiveFilters(filters: NodeFilters): number {
   let count = 0;
   if (filters.search.trim()) count += 1;
   if (filters.provisionStates.length > 0) count += 1;
+  if (filters.resourceClasses.length > 0) count += 1;
   if (filters.maintenance !== 'all') count += 1;
   return count;
 }
 
-/** Provision states actually present in the fleet, with counts, for the filter menu. */
-export function provisionStateCounts(rows: readonly NodeRow[]): Array<{ state: string; count: number }> {
+function countBy(
+  rows: readonly NodeRow[],
+  key: (row: NodeRow) => string,
+): Array<{ value: string; count: number }> {
   const counts = new Map<string, number>();
   for (const row of rows) {
-    const state = row.provisionState ?? 'unknown';
-    counts.set(state, (counts.get(state) ?? 0) + 1);
+    const value = key(row);
+    counts.set(value, (counts.get(value) ?? 0) + 1);
   }
   return [...counts.entries()]
-    .map(([state, count]) => ({ state, count }))
-    .sort((a, b) => b.count - a.count || a.state.localeCompare(b.state));
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+}
+
+/** Provision states actually present in the fleet, with counts, for the filter menu. */
+export function provisionStateCounts(rows: readonly NodeRow[]): Array<{ state: string; count: number }> {
+  return countBy(rows, provisionStateKey).map(({ value, count }) => ({ state: value, count }));
+}
+
+/** Resource classes actually present in the fleet, with counts, for the filter menu. */
+export function resourceClassCounts(
+  rows: readonly NodeRow[],
+): Array<{ resourceClass: string; count: number }> {
+  return countBy(rows, resourceClassKey).map(({ value, count }) => ({ resourceClass: value, count }));
 }
