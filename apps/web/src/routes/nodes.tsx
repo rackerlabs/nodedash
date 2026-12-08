@@ -39,7 +39,9 @@ import {
   applyNodeFilters,
   countActiveFilters,
   EMPTY_FILTERS,
+  NO_RESOURCE_CLASS,
   provisionStateCounts,
+  resourceClassCounts,
   type MaintenanceFilter,
   type NodeFilters,
 } from '@/features/nodes/filters';
@@ -57,6 +59,69 @@ const MAINTENANCE_LABELS: Record<MaintenanceFilter, string> = {
   exclude: 'Exclude maintenance',
 };
 
+interface FilterOption {
+  value: string;
+  /** Null renders as "none", for nodes with the field unset. */
+  label: string | null;
+  count: number;
+}
+
+/** Checkbox menu of the values present in the fleet; selected values are a union. */
+function MultiSelectFilter({
+  title,
+  menuLabel,
+  clearLabel,
+  options,
+  selected,
+  onChange,
+}: {
+  title: string;
+  menuLabel: string;
+  clearLabel: string;
+  options: FilterOption[];
+  selected: string[];
+  onChange: (selected: string[]) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="outline" size="sm" className="gap-2">
+          <Filter className="size-4" />
+          {title}
+          {selected.length > 0 ? <Badge tone="active">{selected.length}</Badge> : null}
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="max-h-96 w-64 overflow-y-auto">
+        <DropdownMenuLabel>{menuLabel}</DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        {options.map(({ value, label, count }) => (
+          <DropdownMenuCheckboxItem
+            key={value}
+            checked={selected.includes(value)}
+            onCheckedChange={(checked) =>
+              onChange(checked ? [...selected, value] : selected.filter((entry) => entry !== value))
+            }
+            onSelect={(event) => event.preventDefault()}
+          >
+            {label === null ? (
+              <span className="text-xs text-muted-foreground italic">none</span>
+            ) : (
+              <span className="font-mono text-xs">{label}</span>
+            )}
+            <span className="ml-auto text-xs text-muted-foreground">{formatCount(count)}</span>
+          </DropdownMenuCheckboxItem>
+        ))}
+        {selected.length > 0 ? (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => onChange([])}>{clearLabel}</DropdownMenuItem>
+          </>
+        ) : null}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 export function NodesPage() {
   const session = useSession();
   const region = useRegion();
@@ -73,6 +138,7 @@ export function NodesPage() {
   const deferredFilters = useDeferredValue(filters);
   const filtered = useMemo(() => applyNodeFilters(rows, deferredFilters), [rows, deferredFilters]);
   const stateCounts = useMemo(() => provisionStateCounts(rows), [rows]);
+  const classCounts = useMemo(() => resourceClassCounts(rows), [rows]);
   const activeFilters = countActiveFilters(filters);
   const isStale = filters !== deferredFilters;
 
@@ -94,49 +160,27 @@ export function NodesPage() {
           className="w-72"
         />
 
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="sm" className="gap-2">
-              <Filter className="size-4" />
-              Provision state
-              {filters.provisionStates.length > 0 ? (
-                <Badge tone="active">{filters.provisionStates.length}</Badge>
-              ) : null}
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="max-h-96 w-64 overflow-y-auto">
-            <DropdownMenuLabel>Filter by provision state</DropdownMenuLabel>
-            <DropdownMenuSeparator />
-            {stateCounts.map(({ state, count }) => (
-              <DropdownMenuCheckboxItem
-                key={state}
-                checked={filters.provisionStates.includes(state)}
-                onCheckedChange={(checked) =>
-                  setFilters((current) => ({
-                    ...current,
-                    provisionStates: checked
-                      ? [...current.provisionStates, state]
-                      : current.provisionStates.filter((value) => value !== state),
-                  }))
-                }
-                onSelect={(event) => event.preventDefault()}
-              >
-                <span className="font-mono text-xs">{state}</span>
-                <span className="ml-auto text-xs text-muted-foreground">{formatCount(count)}</span>
-              </DropdownMenuCheckboxItem>
-            ))}
-            {filters.provisionStates.length > 0 ? (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onSelect={() => setFilters((current) => ({ ...current, provisionStates: [] }))}
-                >
-                  Clear state filter
-                </DropdownMenuItem>
-              </>
-            ) : null}
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <MultiSelectFilter
+          title="Provision state"
+          menuLabel="Filter by provision state"
+          clearLabel="Clear state filter"
+          options={stateCounts.map(({ state, count }) => ({ value: state, label: state, count }))}
+          selected={filters.provisionStates}
+          onChange={(provisionStates) => setFilters((current) => ({ ...current, provisionStates }))}
+        />
+
+        <MultiSelectFilter
+          title="Resource class"
+          menuLabel="Filter by resource class"
+          clearLabel="Clear resource class filter"
+          options={classCounts.map(({ resourceClass, count }) => ({
+            value: resourceClass,
+            label: resourceClass === NO_RESOURCE_CLASS ? null : resourceClass,
+            count,
+          }))}
+          selected={filters.resourceClasses}
+          onChange={(resourceClasses) => setFilters((current) => ({ ...current, resourceClasses }))}
+        />
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -272,7 +316,7 @@ export function NodesPage() {
         <Empty
           icon={<Filter />}
           title="No nodes match your filters"
-          description="Loosen the search or clear the state and maintenance filters."
+          description="Loosen the search or clear the state, resource class and maintenance filters."
           action={
             <Button variant="outline" size="sm" onClick={() => setFilters(EMPTY_FILTERS)}>
               Reset filters

@@ -243,6 +243,39 @@ test.describe('fleet view', () => {
     await expect(counter).toHaveText(total);
   });
 
+  test('filters by resource class', async ({ page }) => {
+    await signIn(page);
+    await chooseProject(page);
+
+    const counter = page.getByTestId('node-count');
+    await expect(counter).not.toHaveText('0');
+    const total = await counter.innerText();
+
+    await page.getByRole('button', { name: 'Resource class', exact: true }).click();
+    await page.getByRole('menuitemcheckbox', { name: /^baremetal-gpu/ }).click();
+    await page.keyboard.press('Escape');
+    await expect(counter).not.toHaveText(total);
+    expect(count(await counter.innerText())).toBeGreaterThan(0);
+
+    // The table is virtualized, so this checks the rendered rows, which is enough.
+    const columnIndex = await page
+      .getByRole('columnheader')
+      .evaluateAll((headers) =>
+        headers.findIndex((header) => header.textContent?.includes('Resource class')),
+      );
+    const shown = await page
+      .getByRole('row')
+      .filter({ has: page.getByRole('cell') })
+      .evaluateAll(
+        (rows, index) => rows.map((row) => row.querySelectorAll('[role=cell]')[index]?.textContent?.trim()),
+        columnIndex,
+      );
+    expect(new Set(shown)).toEqual(new Set(['baremetal-gpu']));
+
+    await page.getByRole('button', { name: 'Reset filters' }).click();
+    await expect(counter).toHaveText(total);
+  });
+
   test('exports the filtered, sorted fleet as CSV with every column', async ({ page }) => {
     await signIn(page);
     await chooseProject(page);
