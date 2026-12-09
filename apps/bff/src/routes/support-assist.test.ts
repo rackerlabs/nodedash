@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import { createServer, get, type Server } from 'node:http';
+import { createHash, X509Certificate } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { once } from 'node:events';
 import { connect, type AddressInfo } from 'node:net';
@@ -30,6 +31,7 @@ import type { KeystoneClient } from '../keystone.ts';
 import { audit } from '../audit.ts';
 import { archiveStoreFor } from '../support-assist-archives.ts';
 import { registerSupportAssistRoutes } from './support-assist.ts';
+import { registerNodeRoutes } from './nodes.ts';
 
 vi.mock('../audit.ts', () => ({ audit: vi.fn() }));
 
@@ -49,6 +51,17 @@ function localDispatcher(port: number, connectedHosts: string[]) {
   });
 }
 
+const certificate = `-----BEGIN CERTIFICATE-----
+MIIBPTCB5KADAgECAgEBMAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME2Rlc3RpbmF0
+aW9uLXJvb3QtY2EwHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAwWjAeMRww
+GgYDVQQDDBNkZXN0aW5hdGlvbi1yb290LWNhMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAE5y5LrBwyVJP/kScT3ar4no+7ncV0zpooVw6F3j6KASDCwPs2OsOuDiNk
+l0vIi2LUc6ULqUxpkxAmdVnrowS1r6MTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggq
+hkjOPQQDAgNIADBFAiB+AexdXRMTvqSeEq+FcAmIAAScFlQtmTQGYDetjbfNvwIh
+AMLB1oSCuH2OGJ5+YWTBqvZ9c4CPm77kO9Oozpw7R3V+
+-----END CERTIFICATE-----
+`;
+const fingerprint = createHash('sha256').update(new X509Certificate(certificate).raw).digest('hex');
 const archive = 'TSR20260102120000_ABC1234.zip';
 const monitor = '/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_123';
 const uuid = '12345678-1234-4234-8234-123456789abc';
@@ -70,6 +83,10 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
   let vendorStatus: number;
   let acceptStatus: number;
   let collectStatus: number;
+  let provisionStatus: number;
+  let fingerprints: string[];
+  let trustStatus: number;
+  let runbookCertificate: string;
   let driver: string;
   let hangJob: boolean;
   let storageStatus: number;
@@ -100,6 +117,10 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     vendorStatus = 200;
     acceptStatus = 200;
     collectStatus = 200;
+    provisionStatus = 202;
+    fingerprints = [fingerprint];
+    trustStatus = 200;
+    runbookCertificate = certificate;
     driver = 'idrac';
     hangJob = false;
     storageStatus = 200;
@@ -197,6 +218,29 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
       if (req.url === '/v1') {
         res.setHeader('X-OpenStack-Ironic-API-Maximum-Version', '1.114');
         res.end('{}');
+      } else if (req.url === '/v1/runbooks/supportassist-client-trust') {
+        res.end(
+          JSON.stringify({
+            uuid,
+            name: 'supportassist-client-trust',
+            disable_ramdisk: true,
+            steps: [
+              {
+                interface: 'management',
+                step: 'add_client_trust_certificate',
+                args: { certificate: runbookCertificate },
+              },
+            ],
+          }),
+        );
+      } else if (req.url?.endsWith('/get_client_trust_certificate_fingerprints')) {
+        res.statusCode = trustStatus;
+        res.end(
+          JSON.stringify(trustStatus === 200 ? { fingerprints } : { error_message: 'Trust export failed' }),
+        );
+      } else if (req.url?.endsWith('/states/provision') && req.method === 'PUT') {
+        res.statusCode = provisionStatus;
+        res.end();
       } else if (req.url?.endsWith('/methods')) {
         res.statusCode = vendorStatus;
         res.end(
@@ -292,6 +336,7 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
       if (error instanceof HttpError) return reply.code(error.status).send({ error: error.message });
       throw error;
     });
+    registerNodeRoutes(app, config, {} as KeystoneClient, new IronicClient(config));
     registerSupportAssistRoutes(
       app,
       config,
@@ -308,6 +353,71 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
       await new Promise<void>((resolve, reject) =>
         upstream.close((error) => (error ? reject(error) : resolve())),
       );
+  });
+
+  it.each(['service', 'clean'])(
+    'forwards the existing runbook through %s with the user token',
+    async (action) => {
+      const response = await app.inject({
+        method: 'PUT',
+        url: `${base}/${action}`,
+        payload: { runbook: uuid },
+      });
+      expect(response.statusCode).toBe(204);
+      expect(calls.find((call) => call.path.endsWith('/states/provision'))).toMatchObject({
+        method: 'PUT',
+        body: JSON.stringify({ target: action, runbook: uuid }),
+        token: 'user-scoped-token',
+      });
+    },
+  );
+
+  it.each(['service', 'clean'])('audits a rejected %s runbook submission', async (action) => {
+    provisionStatus = 409;
+    const response = await app.inject({
+      method: 'PUT',
+      url: `${base}/${action}`,
+      payload: { runbook: uuid },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(vi.mocked(audit).mock.calls.map(([, entry]) => entry)).toEqual([
+      { action: `node.${action}.runbook`, nodeUuid: uuid, outcome: 'requested', detail: { runbook: uuid } },
+      { action: `node.${action}.runbook`, nodeUuid: uuid, outcome: 'failed', detail: { runbook: uuid } },
+    ]);
+    expect(calls.filter((call) => call.path.endsWith('/states/provision'))).toHaveLength(1);
+  });
+
+  it('compares installed trust with the existing runbook, allowing extra certificates', async () => {
+    fingerprints.push('a'.repeat(64));
+    const response = await app.inject({ method: 'GET', url: `${base}/support-assist/trust` });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ ready: true, runbook_uuid: uuid });
+    expect(calls.every((call) => call.method === 'GET')).toBe(true);
+  });
+
+  it('reports missing trust and blocks collection before accepting EULA', async () => {
+    fingerprints = [];
+    config.supportAssistAutoAcceptEula = true;
+    const status = await app.inject({ method: 'GET', url: `${base}/support-assist/trust` });
+    expect(status.json()).toEqual({ ready: false, runbook_uuid: uuid });
+    const response = await app.inject({
+      method: 'POST',
+      url: `${base}/support-assist`,
+      headers: { 'x-csrf-token': 'test-csrf-token' },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(calls.some((call) => call.method === 'POST')).toBe(false);
+  });
+
+  it('stops when trust export fails or the runbook certificate is invalid', async () => {
+    trustStatus = 500;
+    let response = await app.inject({ method: 'GET', url: `${base}/support-assist/trust` });
+    expect(response.statusCode).toBe(502);
+    trustStatus = 200;
+    runbookCertificate = 'invalid PEM';
+    response = await app.inject({ method: 'GET', url: `${base}/support-assist/trust` });
+    expect(response.statusCode).toBe(406);
+    expect(calls.some((call) => call.method !== 'GET')).toBe(false);
   });
 
   it('lists the UUID directory without inventory, newest first, using storage credentials only', async () => {

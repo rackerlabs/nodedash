@@ -16,6 +16,7 @@ limitations under the License.
 
 import { z } from 'zod';
 import { toneLookup } from './tone.ts';
+import type { IronicNode } from './ironic.ts';
 
 /** Methods provided by the downstream Ironic idrac vendor interface. */
 export const SUPPORT_ASSIST_METHODS = {
@@ -23,7 +24,28 @@ export const SUPPORT_ASSIST_METHODS = {
   acceptEula: 'support_assist_accept_eula',
   collect: 'support_assist_collect',
   job: 'get_job_status',
+  trust: 'get_client_trust_certificate_fingerprints',
 } as const;
+
+export const SUPPORT_ASSIST_TRUST_RUNBOOK = 'supportassist-client-trust';
+export const SupportAssistTrustSchema = z.object({
+  ready: z.boolean(),
+  runbook_uuid: z.string(),
+});
+
+/** Provision trust only through states supported by the deployed service API. */
+export function supportAssistTrustAction(
+  node: Pick<IronicNode, 'provision_state' | 'target_provision_state' | 'maintenance'>,
+): 'service' | 'clean' {
+  if (node.maintenance || node.target_provision_state) {
+    throw new Error('Trust is missing. Wait for the node operation to finish and resolve maintenance first.');
+  }
+  if (node.provision_state === 'active') return 'service';
+  if (node.provision_state === 'manageable') return 'clean';
+  throw new Error(
+    `Trust is missing. Run ${SUPPORT_ASSIST_TRUST_RUNBOOK} when the node is active or manageable; current state: ${node.provision_state}.`,
+  );
+}
 
 // Require the whole filename, including rejection of a trailing newline.
 export const SUPPORT_ASSIST_ARCHIVE_NAME = /^TSR[0-9]{14}_[A-Za-z0-9]+\.zip(?![\s\S])/;

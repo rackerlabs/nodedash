@@ -18,12 +18,15 @@ import {
   SUPPORT_ASSIST_METHODS,
   SUPPORT_ASSIST_ARCHIVE_NAME,
   SUPPORT_ASSIST_DRIVER,
+  SUPPORT_ASSIST_TRUST_RUNBOOK,
+  RunbookSchema,
   SupportAssistTaskSchema,
   supportsSupportAssist,
   supportsSupportAssistEulaAcceptance,
   type VendorPassthruMethods,
 } from '@nodedash/shared';
 import { Readable } from 'node:stream';
+import { createHash, X509Certificate } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { audit } from '../audit.ts';
@@ -70,6 +73,61 @@ export function registerSupportAssistRoutes(
   function methodPath(uuid: string, method: string) {
     return nodePath(uuid, `/vendor_passthru/${method}`);
   }
+
+  async function trustStatus(target: IronicTarget, uuid: string) {
+    await requireSupportAssistDriver(target, uuid);
+    const { capabilities } = await ironic.capabilities(target.endpoint);
+    if (!capabilities.runbooks) throw unsupported('This Ironic API does not support runbooks.');
+    const methods = await methodsFor(target, uuid);
+    if (!methods[SUPPORT_ASSIST_METHODS.trust]?.http_methods.includes('GET')) {
+      throw unsupported('This Ironic driver does not support reading outbound HTTPS trust.');
+    }
+    const runbook = RunbookSchema.parse(
+      await ironic.json(target, `/v1/runbooks/${SUPPORT_ASSIST_TRUST_RUNBOOK}`),
+    );
+    const step = runbook.steps[0];
+    if (
+      runbook.disable_ramdisk !== true ||
+      runbook.steps.length !== 1 ||
+      step?.interface !== 'management' ||
+      step.step !== 'add_client_trust_certificate'
+    ) {
+      throw unsupported(
+        'The SupportAssist trust runbook must contain only the ramdisk-free certificate step.',
+      );
+    }
+    const pem = step.args?.certificate;
+    const certificates =
+      typeof pem === 'string'
+        ? [...pem.matchAll(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g)]
+        : [];
+    if (
+      !certificates.length ||
+      typeof pem !== 'string' ||
+      pem.replace(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g, '').trim()
+    ) {
+      throw unsupported('The SupportAssist trust runbook contains an invalid certificate bundle.');
+    }
+    let required: string[];
+    try {
+      required = certificates.map(([certificate]) =>
+        createHash('sha256').update(new X509Certificate(certificate).raw).digest('hex'),
+      );
+    } catch {
+      throw unsupported('The SupportAssist trust runbook contains an invalid certificate bundle.');
+    }
+    const { fingerprints } = z
+      .object({ fingerprints: z.array(z.string().regex(/^[a-f0-9]{64}$/)) })
+      .parse(await ironic.json(target, methodPath(uuid, SUPPORT_ASSIST_METHODS.trust)));
+    return {
+      ready: required.every((fingerprint) => fingerprints.includes(fingerprint)),
+      runbook_uuid: runbook.uuid,
+    };
+  }
+
+  app.get<{ Params: NodeParams }>('/api/nodes/:region/:uuid/support-assist/trust', async (request) =>
+    trustStatus(await ironicTarget(keystone, request), request.params.uuid),
+  );
 
   app.get<{ Params: NodeParams }>('/api/nodes/:region/:uuid/vendor-passthru/methods', async (request) => {
     const target = await ironicTarget(keystone, request);
@@ -130,6 +188,13 @@ export function registerSupportAssistRoutes(
     const { supported, canAcceptEula } = await capabilityFor(target, uuid);
     if (!supported) {
       throw unsupported('This node’s driver does not offer the required SupportAssist methods.');
+    }
+    if (!(await trustStatus(target, uuid)).ready) {
+      throw new HttpError(
+        409,
+        'conflict',
+        'SupportAssist HTTPS trust is missing. Run supportassist-client-trust before collection.',
+      );
     }
     if (config.supportAssistAutoAcceptEula && canAcceptEula) {
       const status = await eulaStatus(target, uuid);

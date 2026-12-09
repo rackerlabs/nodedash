@@ -206,6 +206,14 @@ export const handlers = [
     });
   }),
 
+  http.put('/api/nodes/:region/:uuid/clean', async ({ params, request }) => {
+    const { runbook } = await body<{ runbook: string }>(request);
+    return respond(() => {
+      backend.runRunbook(String(params.uuid), runbook, 'clean');
+      return undefined;
+    });
+  }),
+
   http.get('/api/nodes/:region/:uuid/history', ({ params, request }) => {
     const url = new URL(request.url);
     return respond(
@@ -243,6 +251,9 @@ export const handlers = [
 
   http.get('/api/nodes/:region/:uuid/vendor-passthru/methods', ({ params }) =>
     respond(() => backend.vendorPassthruMethods(String(params.uuid)), { read: true }),
+  ),
+  http.get('/api/nodes/:region/:uuid/support-assist/trust', ({ params }) =>
+    respond(() => backend.supportAssistTrust(String(params.uuid)), { read: true }),
   ),
   http.get('/api/nodes/:region/:uuid/support-assist/eula', ({ params }) =>
     respond(() => backend.supportAssistEula(String(params.uuid)), { read: true }),

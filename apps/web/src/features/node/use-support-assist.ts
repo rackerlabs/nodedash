@@ -26,6 +26,7 @@ import { ApiRequestError, isForbidden } from '@/lib/api/client';
 import { api } from '@/lib/api/endpoints';
 import { qk } from '@/lib/api/keys';
 import { useRegion } from '@/lib/paths';
+import { prepareSupportAssist } from './prepare-support-assist';
 
 export function useSupportAssistSupported(
   uuid: string,
@@ -148,8 +149,23 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
       setArchiveWait(null);
     };
   }, [queryClient, region, uuid, options.enabled, options.taskMonitor, completed, before]);
+  const [preparation, setPreparation] = useState('');
+  const preparationController = useRef<AbortController | null>(null);
+  useEffect(() => () => preparationController.current?.abort(), [region, uuid]);
   const start = useMutation({
-    mutationFn: () => api.startSupportAssist(region, uuid),
+    retry: false,
+    mutationFn: async () => {
+      const controller = new AbortController();
+      preparationController.current = controller;
+      try {
+        await prepareSupportAssist(region, uuid, controller.signal, setPreparation);
+        controller.signal.throwIfAborted();
+        setPreparation('Starting collection…');
+        return await api.startSupportAssist(region, uuid);
+      } finally {
+        if (!controller.signal.aborted) setPreparation('');
+      }
+    },
     onMutate: () => ({ names: archives.data && new Set(archives.data.map((archive) => archive.name)) }),
     onSuccess: (task, _variables, context) => {
       if (task.task_monitor && context?.names) {
@@ -173,5 +189,5 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
       : archiveWait.expired || archives.isError
         ? null
         : ('waiting' as const);
-  return { eula, acceptEula, job, start, archives, archiveStatus };
+  return { eula, acceptEula, job, start, archives, archiveStatus, preparation };
 }
