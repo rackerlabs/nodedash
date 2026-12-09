@@ -32,6 +32,7 @@ import {
   NodeLogArchiveListSchema,
   NodeLogContentSchema,
   RegionListSchema,
+  ProjectNamesSchema,
   ScopeOptionsSchema,
   SessionSchema,
   SupportAssistEulaSchema,
@@ -87,6 +88,8 @@ export const api = {
       schema: ScopeOptionsSchema,
       query: { search: params.search, domainId: params.domainId },
     }),
+
+  projectNames: () => request('/projects/names', { schema: ProjectNamesSchema }),
 
   setScope: (projectId: string) =>
     request('/scope', { method: 'PUT', body: { projectId }, schema: SessionSchema }),
