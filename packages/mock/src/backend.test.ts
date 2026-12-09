@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isPciBridge, isSwitchDriver, NodeInventorySchema, pciClassLabel } from '@nodedash/shared';
 import { createMockBackend, MockApiError } from './backend.ts';
 import { findScenario } from './scenarios.ts';
+import * as fixtures from './fixtures.ts';
 
 function setup(scenarioId = 'default') {
   const scenario = { ...findScenario(scenarioId), latencyMs: 0 };
@@ -191,6 +192,141 @@ describe('mock backend: power', () => {
 });
 
 describe('mock backend: runbooks', () => {
+  it.each(['active', 'manageable'])('reports runbook failure correctly from %s', (state) => {
+    let now = 2_000_000;
+    const backend = createMockBackend({
+      scenario: { ...findScenario('default'), latencyMs: 0 },
+      now: () => now,
+    });
+    backend.login('corp-sso');
+    backend.setScope(backend.fixtures.projects[0]!.id);
+    const node = backend.listNodes({}).nodes[0]!;
+    const runbook = backend.fixtures.runbooks.find(
+      (candidate) =>
+        candidate.name === (state === 'active' ? 'nvme-secure-erase' : 'supportassist-client-trust'),
+    )!;
+    backend.fixtures.supportAssistTrustFailures.add(node.uuid);
+    Object.assign(node, {
+      driver: 'idrac',
+      provision_state: state,
+      target_provision_state: null,
+      maintenance: false,
+      traits: runbook.traits,
+    });
+    backend.runRunbook(node.uuid, runbook.uuid, state === 'active' ? 'service' : 'clean');
+    now += 30_000;
+    expect(backend.getNode(node.uuid)).toMatchObject({
+      provision_state: state === 'active' ? 'service failed' : 'clean failed',
+      maintenance: state === 'manageable',
+      last_error: expect.stringContaining(state === 'active' ? 'Service step failed' : 'Clean step failed'),
+    });
+  });
+
+  it('reports missing and invalid trust runbook configuration before collection', () => {
+    const { backend, nodes } = setup();
+    const node = nodes.find((candidate) => candidate.driver === 'idrac')!;
+    const runbook = backend.fixtures.runbooks.find(
+      (candidate) => candidate.name === 'supportassist-client-trust',
+    )!;
+    runbook.disable_ramdisk = false;
+    expect(() => backend.supportAssistTrust(node.uuid)).toThrow(/ramdisk-free/);
+    expect(() => backend.startSupportAssist(node.uuid)).toThrow(/ramdisk-free/);
+    runbook.disable_ramdisk = true;
+    runbook.steps[0]!.args = { certificate: 'invalid PEM' };
+    expect(() => backend.supportAssistTrust(node.uuid)).toThrow(/invalid certificate bundle/);
+    backend.fixtures.runbooks.splice(backend.fixtures.runbooks.indexOf(runbook), 1);
+    expect(() => backend.supportAssistTrust(node.uuid)).toThrowError(
+      expect.objectContaining({ status: 404 }),
+    );
+  });
+
+  describe('manual cleaning follows the same rules as the BFF', () => {
+    const arrange = () => {
+      const { backend, nodes } = setup();
+      const node = nodes.find((candidate) => candidate.driver === 'idrac')!;
+      const runbook = backend.fixtures.runbooks.find(
+        (candidate) => candidate.name === 'supportassist-client-trust',
+      )!;
+      Object.assign(node, {
+        provision_state: 'manageable',
+        target_provision_state: null,
+        maintenance: false,
+        traits: runbook.traits,
+      });
+      return { backend, node, runbook };
+    };
+    it.each([
+      ['an extra step', 406],
+      ['a non-idrac node', 406],
+      ['a different runbook', 400],
+      ['a missing trust runbook', 404],
+    ])('refuses %s without starting a run', (name, status) => {
+      const { backend, node, runbook } = arrange();
+      let ref = runbook.uuid;
+      if (name === 'an extra step') runbook.steps.push({ interface: 'deploy', step: 'erase_devices' });
+      if (name === 'a non-idrac node') node.driver = 'redfish';
+      if (name === 'a different runbook') ref = 'nvme-secure-erase';
+      if (name === 'a missing trust runbook')
+        backend.fixtures.runbooks.splice(backend.fixtures.runbooks.indexOf(runbook), 1);
+      expect(() => backend.runRunbook(node.uuid, ref, 'clean')).toThrowError(
+        expect.objectContaining({ status }),
+      );
+      expect(node.provision_state).toBe('manageable');
+    });
+  });
+  it('requires runbooks capability for trust discovery', () => {
+    const backend = createMockBackend({
+      scenario: { ...findScenario('default'), latencyMs: 0, serverMaxVersion: '1.90' },
+    });
+    backend.login('corp-sso');
+    backend.setScope(backend.fixtures.projects[0]!.id);
+    const node = backend.listNodes({}).nodes.find((candidate) => candidate.driver === 'idrac')!;
+    expect(() => backend.supportAssistTrust(node.uuid)).toThrow(/does not support runbooks/);
+  });
+
+  it('requires the advertised trust method', () => {
+    const { backend, nodes } = setup();
+    const node = nodes.find((candidate) => candidate.driver === 'idrac')!;
+    const methods = vi.spyOn(fixtures, 'vendorPassthruMethodsFor').mockReturnValue({});
+    try {
+      expect(() => backend.supportAssistTrust(node.uuid)).toThrow(
+        /does not support reading outbound HTTPS trust/,
+      );
+    } finally {
+      methods.mockRestore();
+    }
+  });
+
+  it.each(['active', 'manageable'] as const)(
+    'installs missing trust and restores %s after the runbook',
+    (state) => {
+      let now = 2_000_000;
+      const backend = createMockBackend({
+        scenario: { ...findScenario('default'), latencyMs: 0 },
+        now: () => now,
+      });
+      backend.login('corp-sso');
+      backend.setScope(backend.fixtures.projects[0]!.id);
+      const node = backend.listNodes({}).nodes.find((candidate) => candidate.driver === 'idrac')!;
+      const runbook = backend.fixtures.runbooks.find(
+        (candidate) => candidate.name === 'supportassist-client-trust',
+      )!;
+      node.provision_state = state;
+      node.target_provision_state = null;
+      node.maintenance = false;
+      node.traits = runbook.traits;
+      backend.fixtures.supportAssistTrust.set(node.uuid, false);
+      expect(backend.supportAssistTrust(node.uuid).ready).toBe(false);
+      expect(() => backend.startSupportAssist(node.uuid)).toThrow(/trust is missing/);
+      backend.runRunbook(node.uuid, runbook.uuid, state === 'active' ? 'service' : 'clean');
+      expect(backend.getNode(node.uuid).provision_state).toBe(state === 'active' ? 'servicing' : 'cleaning');
+      expect(backend.supportAssistTrust(node.uuid).ready).toBe(false);
+      now += 30_000;
+      expect(backend.getNode(node.uuid).provision_state).toBe(state);
+      expect(backend.supportAssistTrust(node.uuid).ready).toBe(true);
+    },
+  );
+
   it('refuses a runbook whose traits the node does not carry', () => {
     const { backend, nodes } = setup();
     const node = nodes.find((candidate) => candidate.provision_state === 'active')!;

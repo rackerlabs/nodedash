@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import { useEffect, useRef, useState } from 'react';
+import { useBlocker } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   SUPPORT_ASSIST_DRIVER,
@@ -26,6 +27,7 @@ import { ApiRequestError, isForbidden } from '@/lib/api/client';
 import { api } from '@/lib/api/endpoints';
 import { qk } from '@/lib/api/keys';
 import { useRegion } from '@/lib/paths';
+import { prepareSupportAssist } from './prepare-support-assist';
 
 export function useSupportAssistSupported(
   uuid: string,
@@ -60,6 +62,12 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
   const region = useRegion();
   const queryClient = useQueryClient();
   const key = qk.supportAssist(region, uuid);
+  const trust = useQuery({
+    queryKey: [...key, 'trust'],
+    queryFn: () => api.supportAssistTrust(region, uuid),
+    enabled: options.enabled,
+    retry: false,
+  });
   const eula = useQuery({
     queryKey: [...key, 'eula'],
     queryFn: () => api.supportAssistEula(region, uuid),
@@ -148,8 +156,43 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
       setArchiveWait(null);
     };
   }, [queryClient, region, uuid, options.enabled, options.taskMonitor, completed, before]);
+  const [preparation, setPreparation] = useState('');
+  const preparationController = useRef<AbortController | null>(null);
+  const navigation = useBlocker(({ currentLocation, nextLocation }) => {
+    const controller = preparationController.current;
+    if (!controller || controller.signal.aborted || currentLocation.pathname === nextLocation.pathname) {
+      return false;
+    }
+    if (
+      !window.confirm(
+        'Leave this page? Certificate provisioning already submitted to Ironic will continue, but bundle collection will not start. Stay on this page to collect the bundle automatically.',
+      )
+    ) {
+      return true;
+    }
+    // Stop orchestration before allowing navigation, even if provisioning has just finished.
+    controller.abort();
+    return false;
+  });
+  useEffect(() => {
+    if (navigation.state === 'blocked') navigation.reset();
+  }, [navigation]);
   const start = useMutation({
-    mutationFn: () => api.startSupportAssist(region, uuid),
+    retry: false,
+    mutationFn: async () => {
+      const controller = new AbortController();
+      preparationController.current = controller;
+      try {
+        await prepareSupportAssist(region, uuid, controller.signal, setPreparation);
+        controller.signal.throwIfAborted();
+        preparationController.current = null;
+        setPreparation('Starting collection…');
+        return await api.startSupportAssist(region, uuid);
+      } finally {
+        if (preparationController.current === controller) preparationController.current = null;
+        if (!controller.signal.aborted) setPreparation('');
+      }
+    },
     onMutate: () => ({ names: archives.data && new Set(archives.data.map((archive) => archive.name)) }),
     onSuccess: (task, _variables, context) => {
       if (task.task_monitor && context?.names) {
@@ -157,11 +200,22 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
       }
     },
     onSettled: () => {
+      // Preparation may have installed trust, so the cached readiness is stale either way.
+      void queryClient.invalidateQueries({ queryKey: [...key, 'trust'] });
       if (eula.data?.auto_accept && !eula.data.accepted) {
         void queryClient.invalidateQueries({ queryKey: [...key, 'eula'] });
       }
     },
   });
+  // The hook outlives a node or region change, so drop the old node's orchestration and its result.
+  const resetStart = start.reset;
+  useEffect(() => {
+    setPreparation('');
+    return () => {
+      preparationController.current?.abort();
+      resetStart();
+    };
+  }, [region, uuid, resetStart]);
   const acceptEula = useMutation({
     mutationFn: () => api.acceptSupportAssistEula(region, uuid),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: [...key, 'eula'] }),
@@ -173,5 +227,5 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
       : archiveWait.expired || archives.isError
         ? null
         : ('waiting' as const);
-  return { eula, acceptEula, job, start, archives, archiveStatus };
+  return { trust, eula, acceptEula, job, start, archives, archiveStatus, preparation };
 }

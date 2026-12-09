@@ -19,6 +19,7 @@ the UI degrades to an explanatory empty state rather than an error.
 | 2 | `POST /v1/nodes/{node}/vendor_passthru/support_assist_accept_eula` | Accept Dell's SupportAssist EULA | SupportAssist tab | downstream |
 | 3 | `POST /v1/nodes/{node}/vendor_passthru/support_assist_collect` | Start a SupportAssist collection | SupportAssist tab | downstream |
 | 3a | `GET /v1/nodes/{node}/vendor_passthru/get_job_status` (JSON body) | Poll a collection's Redfish task or Dell job | SupportAssist tab | downstream |
+| 3b | `GET /v1/nodes/{node}/vendor_passthru/get_client_trust_certificate_fingerprints` | Read installed outbound HTTPS trust | SupportAssist collection preflight | downstream |
 | 4 | `GET /v1/nodes/{node}/logs` | List ramdisk/agent log archives the conductor collected | Logs tab | mocked |
 | 5 | `GET /v1/nodes/{node}/logs/{log_id}` | Fetch the content of one log archive | Logs tab | mocked |
 | 6 | `GET /v1/nodes/{node}/health` | Aggregated health: overall state plus BMC sensor readings | Health tab | mocked |
@@ -46,7 +47,7 @@ For contrast — these are real and need no Ironic work:
 
 ---
 
-## 1–3a. SupportAssist (downstream Ironic)
+## 1–3b. SupportAssist (downstream Ironic)
 
 SupportAssist uses the downstream `idrac` vendor interface, discovered per node through
 `vendor_passthru/methods`.
@@ -72,6 +73,41 @@ allows to call that vendor method on the node (`baremetal:node:vendor_passthru`)
 own token. With `SUPPORT_ASSIST_AUTO_ACCEPT_EULA=1` the CSRF-protected collection POST accepts an unaccepted
 EULA as the signed-in user before starting collection. Every acceptance is audit logged as
 `node.supportAssist.acceptEula`. Automatic ones carry `automatic: true`.
+
+Before collection, `GET /api/nodes/{region}/{node}/support-assist/trust` reads the certificate
+bundle from Ironic's existing `supportassist-client-trust` runbook and compares its DER SHA-256
+fingerprints with the read-only vendor method's `{"fingerprints": ["<lowercase SHA-256 hex>"]}` response.
+Additional installed certificates are preserved. If trust is missing, the open page submits that
+runbook by UUID: service steps for `active`, manual cleaning for `manageable`. Ironic enforces
+runbook traits and authorization. Other states, maintenance and pending transitions stop preparation;
+NodeDash does not manage/provide nodes or force recovery. The page waits up to ten minutes and checks
+trust again before collecting. The collection POST independently checks trust and returns 409 when
+it is missing. Export or configuration errors stop collection. The page checks these prerequisites
+before enabling collection and shows a reason when the runbook or API support is missing. The manual
+clean route accepts only `supportassist-client-trust`, by name or UUID, and only while that runbook is
+still a single ramdisk-free certificate step and the node uses the `idrac` driver. It submits the
+runbook UUID it checked. The BFF and the mock backend apply the same shared rules.
+
+How preparation ends once the runbook is submitted (`service` from `active`, `clean` from `manageable`):
+
+| Node state | Result |
+| --- | --- |
+| back in the starting state with no pending target | Done. Trust is verified before collection starts. |
+| `servicing`, `service wait`, `service hold` (or the `clean` equivalents) | Still running. Ironic owns holds and waits, so the page keeps polling. |
+| `service failed` or `clean failed` | Stop and show Ironic's `last_error`. |
+| maintenance set, or any other state | Stop and ask for the node to be inspected. |
+| no result after ten minutes | Stop and ask for the Ironic operation to be checked before retrying. |
+
+A `last_error` left over from before the submission is ignored unless the node is in a failed state.
+Reloading or closing the tab ends orchestration the same way as leaving the page: Ironic finishes the
+operation, and a later attempt is refused until the node is idle, and then re-checks trust.
+
+Keep the page open during preparation. Leaving it stops further orchestration, while an accepted
+Ironic operation continues. In-app navigation during preparation asks for confirmation that provisioning
+will continue but bundle collection will not start; cancelling keeps preparation running on the page.
+A timeout or lost submission response requires checking the node before
+retrying; mutations are never automatically retried. No Argo workflow or enrollment hook is involved.
+Deploy the Ironic vendor method before deploying this NodeDash collection flow.
 
 The browser sends `POST /api/nodes/{region}/{node}/support-assist/job`; the BFF sends a GET with a JSON
 body to Ironic using Node’s HTTP client, because fetch forbids GET bodies. That call fails with 504

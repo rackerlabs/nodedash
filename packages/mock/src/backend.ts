@@ -19,10 +19,17 @@ import {
   DEFAULT_BRANDING,
   buildCapabilityReport,
   canRunServiceSteps,
+  canRunCleanSteps,
   isSwitchDriver,
   resolveInstanceName,
   runbookMatchesNode,
   supportsSupportAssist,
+  SUPPORT_ASSIST_TRUST_RUNBOOK,
+  checkSupportAssistCleanRequest,
+  checkSupportAssistTrustRunbook,
+  type SupportAssistRuleFailure,
+  SUPPORT_ASSIST_DRIVER,
+  SUPPORT_ASSIST_METHODS,
   supportsSupportAssistEulaAcceptance,
   toNodeRow,
   type ApiErrorCode,
@@ -83,6 +90,7 @@ interface ServiceRun {
   startedAt: number;
   completeAt: number;
   willFail: boolean;
+  action: 'service' | 'clean';
 }
 
 interface PendingSupportAssistJob {
@@ -139,7 +147,7 @@ export interface MockBackend {
   getBios(uuid: string): unknown;
   getFirmware(uuid: string): unknown;
   listRunbooks(): unknown;
-  runRunbook(uuid: string, runbookRef: string): void;
+  runRunbook(uuid: string, runbookRef: string, action?: 'service' | 'clean'): void;
   getConsole(uuid: string): NodeConsole;
   setConsole(uuid: string, enabled: boolean): void;
   vendorPassthruMethods(uuid: string): VendorPassthruMethods;
@@ -154,6 +162,7 @@ export interface MockBackend {
     query: { limit?: number; marker?: string; severity?: string },
   ): { entries: LogEntry[]; next: string | null };
   supportAssistArchives(uuid: string): SupportAssistArchive[];
+  supportAssistTrust(uuid: string): { ready: boolean; runbook_uuid: string };
   supportAssistEula(uuid: string): { accepted: boolean };
   acceptSupportAssistEula(uuid: string): unknown;
   startSupportAssist(uuid: string): { task_monitor: string };
@@ -283,11 +292,14 @@ export function createMockBackend(options: MockBackendOptions): MockBackend {
       serviceRuns.delete(uuid);
       if (!node) continue;
       if (run.willFail) {
-        node.provision_state = 'service failed';
-        node.last_error = `Service step failed while running runbook ${run.runbookName}: agent command timed out`;
+        const cleaning = run.action === 'clean';
+        node.provision_state = cleaning ? 'clean failed' : 'service failed';
+        node.last_error = `${cleaning ? 'Clean' : 'Service'} step failed while running runbook ${run.runbookName}: agent command timed out`;
+        if (cleaning) node.maintenance = true;
       } else {
-        node.provision_state = 'active';
+        node.provision_state = run.action === 'clean' ? 'manageable' : 'active';
         node.last_error = null;
+        if (run.runbookName === SUPPORT_ASSIST_TRUST_RUNBOOK) fixtures.supportAssistTrust.set(uuid, true);
       }
       node.target_provision_state = null;
       node.updated_at = new Date(timestamp).toISOString();
@@ -342,6 +354,32 @@ export function createMockBackend(options: MockBackendOptions): MockBackend {
   }
 
   const capabilities = buildCapabilityReport(scenario.serverMaxVersion);
+
+  const ruleError = (failure: SupportAssistRuleFailure) =>
+    new MockApiError(failure.status, failure.status === 400 ? 'bad_request' : 'unsupported', failure.message);
+
+  function supportAssistTrust(node: IronicNode) {
+    if (node.driver !== SUPPORT_ASSIST_DRIVER) {
+      throw new MockApiError(406, 'unsupported', 'This node’s driver does not offer SupportAssist.');
+    }
+    if (!capabilities.capabilities.runbooks) {
+      throw new MockApiError(406, 'unsupported', 'This Ironic API does not support runbooks.');
+    }
+    if (!vendorPassthruMethodsFor(node.driver)[SUPPORT_ASSIST_METHODS.trust]?.http_methods.includes('GET')) {
+      throw new MockApiError(
+        406,
+        'unsupported',
+        'This Ironic driver does not support reading outbound HTTPS trust.',
+      );
+    }
+    const runbook = fixtures.runbooks.find((candidate) => candidate.name === SUPPORT_ASSIST_TRUST_RUNBOOK);
+    if (!runbook) {
+      throw new MockApiError(404, 'not_found', `Runbook ${SUPPORT_ASSIST_TRUST_RUNBOOK} does not exist.`);
+    }
+    const checked = checkSupportAssistTrustRunbook(runbook);
+    if (!checked.ok) throw ruleError(checked);
+    return { ready: fixtures.supportAssistTrust.get(node.uuid) !== false, runbook_uuid: checked.uuid };
+  }
 
   return {
     scenario,
@@ -562,15 +600,30 @@ export function createMockBackend(options: MockBackendOptions): MockBackend {
       return { runbooks: fixtures.runbooks };
     },
 
-    runRunbook(uuid: string, runbookRef: string) {
+    runRunbook(uuid: string, runbookRef: string, action: 'service' | 'clean' = 'service') {
       const node = nodeInScope(uuid);
+      const { runbooks, serviceSteps } = capabilities.capabilities;
+      if (!runbooks || (action === 'service' && !serviceSteps)) {
+        throw new MockApiError(406, 'unsupported', 'This Ironic API is too old to run runbooks.');
+      }
+      if (action === 'clean') {
+        const trustRunbook = fixtures.runbooks.find(
+          (candidate) => candidate.name === SUPPORT_ASSIST_TRUST_RUNBOOK,
+        );
+        if (!trustRunbook) {
+          throw new MockApiError(404, 'not_found', `Runbook ${SUPPORT_ASSIST_TRUST_RUNBOOK} does not exist.`);
+        }
+        const check = checkSupportAssistCleanRequest({ driver: node.driver, runbookRef, trustRunbook });
+        if (!check.ok) throw ruleError(check);
+      }
       const runbook = fixtures.runbooks.find(
         (candidate) => candidate.uuid === runbookRef || candidate.name === runbookRef,
       );
       if (!runbook) {
         throw new MockApiError(404, 'not_found', `Runbook ${runbookRef} does not exist.`);
       }
-      const eligibility = canRunServiceSteps(toNodeRow(node));
+      const eligibility =
+        action === 'clean' ? canRunCleanSteps(toNodeRow(node)) : canRunServiceSteps(toNodeRow(node));
       if (!eligibility.allowed) {
         throw new MockApiError(409, 'conflict', eligibility.reason ?? 'Node cannot be serviced.');
       }
@@ -585,15 +638,18 @@ export function createMockBackend(options: MockBackendOptions): MockBackend {
           `Node does not carry any trait required by runbook ${runbook.name}.`,
         );
       }
-      node.provision_state = 'servicing';
-      node.target_provision_state = 'active';
+      node.provision_state = action === 'service' ? 'servicing' : 'cleaning';
+      node.target_provision_state = action === 'service' ? 'active' : 'manageable';
       node.last_error = null;
       serviceRuns.set(uuid, {
         runbookName: runbook.name,
+        action,
         startedAt: now(),
         completeAt: now() + TIMINGS.service,
         // One runbook always fails, so the failure path is reviewable.
-        willFail: runbook.name === 'nvme-secure-erase',
+        willFail:
+          runbook.name === 'nvme-secure-erase' ||
+          (runbook.name === SUPPORT_ASSIST_TRUST_RUNBOOK && fixtures.supportAssistTrustFailures.has(uuid)),
       });
     },
 
@@ -720,6 +776,10 @@ export function createMockBackend(options: MockBackendOptions): MockBackend {
         });
     },
 
+    supportAssistTrust(uuid: string) {
+      return supportAssistTrust(nodeInScope(uuid));
+    },
+
     supportAssistEula(uuid: string) {
       const node = nodeInScope(uuid);
       if (!supportsSupportAssist(node.driver, vendorPassthruMethodsFor(node.driver))) {
@@ -745,6 +805,9 @@ export function createMockBackend(options: MockBackendOptions): MockBackend {
       const node = nodeInScope(uuid);
       if (!supportsSupportAssist(node.driver, vendorPassthruMethodsFor(node.driver))) {
         throw new MockApiError(406, 'unsupported', 'Driver does not offer SupportAssist.');
+      }
+      if (!supportAssistTrust(node).ready) {
+        throw new MockApiError(409, 'conflict', 'SupportAssist HTTPS trust is missing.');
       }
       if (fixtures.supportAssistEula.get(uuid) === false) {
         throw new MockApiError(400, 'bad_request', 'SupportAssist EULA has not been accepted.');

@@ -654,6 +654,154 @@ test.describe('SupportAssist', () => {
     });
   }
 
+  test('disables collection and explains a missing trust runbook', async ({ page }) => {
+    await signIn(page);
+    await chooseProject(page);
+    const uuid = await idracNodeUuid(page);
+    await page.goto(`/nodes/lab-1/${uuid}`);
+    await expect(page.getByRole('link', { name: 'SupportAssist', exact: true })).toBeVisible();
+    await page.evaluate(() => {
+      const runbooks = window.__mockBackend!.fixtures.runbooks;
+      runbooks.splice(
+        runbooks.findIndex((runbook) => runbook.name === 'supportassist-client-trust'),
+        1,
+      );
+    });
+    await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Collect bundle' })).toBeDisabled();
+    await expect(page.getByText('Runbook supportassist-client-trust does not exist.')).toBeVisible();
+  });
+
+  test('confirms leaving during preparation and stops collection only when confirmed', async ({ page }) => {
+    await signIn(page);
+    await chooseProject(page);
+    const uuid = await idracNodeUuid(page);
+    await page.goto(`/nodes/lab-1/${uuid}`);
+    await page.getByRole('link', { name: 'SupportAssist', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Collect bundle' })).toBeEnabled();
+    await page.evaluate((uuid) => {
+      const backend = window.__mockBackend!;
+      const node = backend.fixtures.nodes.find((candidate) => candidate.uuid === uuid)!;
+      const runbook = backend.fixtures.runbooks.find(
+        (candidate) => candidate.name === 'supportassist-client-trust',
+      )!;
+      Object.assign(node, {
+        provision_state: 'manageable',
+        target_provision_state: null,
+        maintenance: false,
+        traits: runbook.traits,
+      });
+      backend.fixtures.supportAssistTrust.set(uuid, false);
+    }, uuid);
+    const collections: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && request.url().endsWith(`/${uuid}/support-assist`)) {
+        collections.push(request.url());
+      }
+    });
+    await page.getByRole('button', { name: 'Collect bundle' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Start collection' }).click();
+    await expect(page.getByRole('dialog').getByRole('status')).toContainText(
+      'Running supportassist-client-trust',
+    );
+    await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    page.once('dialog', async (dialog) => {
+      expect(dialog.type()).toBe('confirm');
+      expect(dialog.message()).toContain(
+        'Certificate provisioning already submitted to Ironic will continue',
+      );
+      expect(dialog.message()).toContain('bundle collection will not start');
+      await dialog.dismiss();
+    });
+    await page.getByRole('link', { name: 'All nodes', exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(`/${uuid}/support-assist$`));
+    await expect(page.getByRole('status')).toContainText('Running supportassist-client-trust');
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`/${uuid}$`));
+    await expect(page.getByText('Running supportassist-client-trust. Keep this page open…')).toHaveCount(0);
+    await expect(page.getByText('Could not start the collection')).toHaveCount(0);
+    expect(await page.evaluate((uuid) => window.__mockBackend!.getNode(uuid).provision_state, uuid)).toBe(
+      'cleaning',
+    );
+    await expect
+      .poll(() => page.evaluate((uuid) => window.__mockBackend!.getNode(uuid).provision_state, uuid), {
+        timeout: 30_000,
+      })
+      .toBe('manageable');
+    expect(collections).toHaveLength(0);
+  });
+
+  for (const state of ['active', 'manageable'] as const) {
+    test(`prepares missing trust through the existing runbook from ${state}`, async ({ page }) => {
+      test.setTimeout(90_000);
+      await signIn(page);
+      await chooseProject(page);
+      const uuid = await idracNodeUuid(page);
+      await page.goto(`/nodes/lab-1/${uuid}/support-assist`);
+      await expect(page.getByRole('button', { name: 'Collect bundle' })).toBeEnabled();
+      await page.evaluate(
+        ({ uuid, state }) => {
+          const backend = window.__mockBackend!;
+          const node = backend.fixtures.nodes.find((candidate) => candidate.uuid === uuid)!;
+          const runbook = backend.fixtures.runbooks.find(
+            (candidate) => candidate.name === 'supportassist-client-trust',
+          )!;
+          node.provision_state = state;
+          node.target_provision_state = null;
+          node.maintenance = false;
+          node.traits = runbook.traits;
+          backend.fixtures.supportAssistTrust.set(uuid, false);
+        },
+        { uuid, state },
+      );
+      await page.getByRole('button', { name: 'Collect bundle' }).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Start collection' }).click();
+      await expect(page.getByRole('dialog').getByRole('status')).toContainText(
+        'Running supportassist-client-trust',
+      );
+      if (state === 'active') {
+        await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
+        page.once('dialog', (dialog) => dialog.dismiss());
+        await page.getByRole('link', { name: 'All nodes', exact: true }).click();
+        await expect(page).toHaveURL(new RegExp(`/${uuid}/support-assist$`));
+      }
+      await expect(page).toHaveURL(/task_monitor=/, { timeout: 60_000 });
+      expect(
+        await page.evaluate(
+          (uuid) => ({
+            ready: window.__mockBackend!.supportAssistTrust(uuid).ready,
+            state: window.__mockBackend!.getNode(uuid).provision_state,
+          }),
+          uuid,
+        ),
+      ).toEqual({ ready: true, state });
+    });
+  }
+
+  test('stops when missing trust cannot be prepared in the current node state', async ({ page }) => {
+    await signIn(page);
+    await chooseProject(page);
+    const uuid = await idracNodeUuid(page);
+    await page.goto(`/nodes/lab-1/${uuid}/support-assist`);
+    await expect(page.getByRole('button', { name: 'Collect bundle' })).toBeEnabled();
+    await page.evaluate((uuid) => {
+      const backend = window.__mockBackend!;
+      const node = backend.fixtures.nodes.find((candidate) => candidate.uuid === uuid)!;
+      node.provision_state = 'available';
+      node.target_provision_state = null;
+      node.maintenance = false;
+      backend.fixtures.supportAssistTrust.set(uuid, false);
+    }, uuid);
+    await page.getByRole('button', { name: 'Collect bundle' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Start collection' }).click();
+    await expect(page.getByText(/Trust is missing.*current state: available/)).toBeVisible();
+    await expect(page).not.toHaveURL(/task_monitor=/);
+    expect(await page.evaluate((uuid) => window.__mockBackend!.getNode(uuid).provision_state, uuid)).toBe(
+      'available',
+    );
+  });
+
   test('starts collection, polls the returned handle and lists a downloadable node archive', async ({
     page,
   }) => {
