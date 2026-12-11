@@ -16,6 +16,7 @@ limitations under the License.
 
 import {
   SUPPORT_ASSIST_METHODS,
+  SUPPORT_ASSIST_TRUST_RUNBOOK,
   isSwitchDriver,
   type BiosSetting,
   type Domain,
@@ -48,6 +49,7 @@ export interface Fixtures {
   firmware: Map<string, FirmwareComponent[]>;
   /** EULA state is held by the BMC; exposed here for test setup. */
   supportAssistEula: Map<string, boolean>;
+  supportAssistTrust: Map<string, boolean>;
   /**
    * Node history, ramdisk logs, BMC health and Redfish event logs. Built lazily:
    * generating them for 5,000 nodes up front costs seconds and a lot of memory for
@@ -94,6 +96,12 @@ export function vendorPassthruMethodsFor(driver: string | null | undefined): Ven
       async: false,
       description: 'Accept the SupportAssist EULA.',
       require_exclusive_lock: true,
+    },
+    [SUPPORT_ASSIST_METHODS.trust]: {
+      http_methods: ['GET'],
+      async: false,
+      description: 'Read outbound HTTPS trust fingerprints.',
+      require_exclusive_lock: false,
     },
     [SUPPORT_ASSIST_METHODS.job]: {
       http_methods: ['GET'],
@@ -595,6 +603,7 @@ export function buildFixtures(options: FixtureOptions): Fixtures {
     bios,
     firmware,
     supportAssistEula,
+    supportAssistTrust: new Map(),
     pciDevices(uuid: string) {
       const node = nodesByUuid.get(uuid);
       if (!node || isSwitchDriver(node.driver)) return [];
@@ -734,7 +743,32 @@ const FIRMWARE_RUNBOOK_FAMILIES: Array<{
 ];
 
 function buildRunbooks(rng: Rng): Runbook[] {
-  const definitions = [...BASELINE_RUNBOOKS];
+  const definitions = [
+    ...BASELINE_RUNBOOKS,
+    {
+      name: SUPPORT_ASSIST_TRUST_RUNBOOK,
+      description: 'Install the approved outbound HTTPS trust certificate without rebooting.',
+      traits: ['CUSTOM_DELL_R650', 'CUSTOM_DELL_R750'],
+      steps: [
+        {
+          interface: 'management',
+          step: 'add_client_trust_certificate',
+          args: {
+            certificate: `-----BEGIN CERTIFICATE-----
+MIIBPTCB5KADAgECAgEBMAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME2Rlc3RpbmF0
+aW9uLXJvb3QtY2EwHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAwWjAeMRww
+GgYDVQQDDBNkZXN0aW5hdGlvbi1yb290LWNhMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAE5y5LrBwyVJP/kScT3ar4no+7ncV0zpooVw6F3j6KASDCwPs2OsOuDiNk
+l0vIi2LUc6ULqUxpkxAmdVnrowS1r6MTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggq
+hkjOPQQDAgNIADBFAiB+AexdXRMTvqSeEq+FcAmIAAScFlQtmTQGYDetjbfNvwIh
+AMLB1oSCuH2OGJ5+YWTBqvZ9c4CPm77kO9Oozpw7R3V+
+-----END CERTIFICATE-----
+`,
+          },
+        },
+      ],
+    },
+  ];
 
   for (const family of FIRMWARE_RUNBOOK_FAMILIES) {
     for (const [index, version] of family.versions.entries()) {
@@ -763,19 +797,23 @@ function buildRunbooks(rng: Rng): Runbook[] {
     }
   }
 
-  return definitions.map((definition) => ({
-    uuid: rng.uuid(),
-    name: definition.name,
-    description: definition.description,
-    traits: definition.traits,
-    steps: definition.steps,
-    disable_ramdisk: false,
-    public: true,
-    owner: null,
-    extra: {},
-    created_at: isoDaysAgo(rng, 400),
-    updated_at: isoDaysAgo(rng, 30),
-  }));
+  return definitions.map((definition) => {
+    // Adding this runbook must not shift the seeded fleet or existing runbook IDs.
+    const runbookRng = definition.name === SUPPORT_ASSIST_TRUST_RUNBOOK ? createRng(0) : rng;
+    return {
+      uuid: runbookRng.uuid(),
+      name: definition.name,
+      description: definition.description,
+      traits: definition.traits,
+      steps: definition.steps,
+      disable_ramdisk: definition.name === SUPPORT_ASSIST_TRUST_RUNBOOK,
+      public: true,
+      owner: null,
+      extra: {},
+      created_at: isoDaysAgo(runbookRng, 400),
+      updated_at: isoDaysAgo(runbookRng, 30),
+    };
+  });
 }
 
 function buildInventory(

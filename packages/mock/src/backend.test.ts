@@ -191,6 +191,36 @@ describe('mock backend: power', () => {
 });
 
 describe('mock backend: runbooks', () => {
+  it.each(['active', 'manageable'] as const)(
+    'installs missing trust and restores %s after the runbook',
+    (state) => {
+      let now = 2_000_000;
+      const backend = createMockBackend({
+        scenario: { ...findScenario('default'), latencyMs: 0 },
+        now: () => now,
+      });
+      backend.login('corp-sso');
+      backend.setScope(backend.fixtures.projects[0]!.id);
+      const node = backend.listNodes({}).nodes.find((candidate) => candidate.driver === 'idrac')!;
+      const runbook = backend.fixtures.runbooks.find(
+        (candidate) => candidate.name === 'supportassist-client-trust',
+      )!;
+      node.provision_state = state;
+      node.target_provision_state = null;
+      node.maintenance = false;
+      node.traits = runbook.traits;
+      backend.fixtures.supportAssistTrust.set(node.uuid, false);
+      expect(backend.supportAssistTrust(node.uuid).ready).toBe(false);
+      expect(() => backend.startSupportAssist(node.uuid)).toThrow(/trust is missing/);
+      backend.runRunbook(node.uuid, runbook.uuid, state === 'active' ? 'service' : 'clean');
+      expect(backend.getNode(node.uuid).provision_state).toBe(state === 'active' ? 'servicing' : 'cleaning');
+      expect(backend.supportAssistTrust(node.uuid).ready).toBe(false);
+      now += 30_000;
+      expect(backend.getNode(node.uuid).provision_state).toBe(state);
+      expect(backend.supportAssistTrust(node.uuid).ready).toBe(true);
+    },
+  );
+
   it('refuses a runbook whose traits the node does not carry', () => {
     const { backend, nodes } = setup();
     const node = nodes.find((candidate) => candidate.provision_state === 'active')!;
