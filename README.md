@@ -112,9 +112,8 @@ build stages carry npm and the dev toolchain; the runtime stage is distroless (n
 and runs as uid 65532 with a read-only root filesystem. Configure it with the same environment variables as
 `apps/bff/.env.example`; `HOST`, `PORT` and `STATIC_DIR` are already set.
 
-CI (`.github/workflows/ci.yml`) tests and builds it on every pull request, and pushes
-`ghcr.io/rackerlabs/nodedash` with build provenance from `main` (tagged `main` and the commit sha) and from `v*`
-tags. Deployments should pin the digest.
+CI pushes it to `ghcr.io/rackerlabs/nodedash` with build provenance; see [releasing](docs/releasing.md).
+Deployments should pin the digest.
 
 ### Helm chart
 
@@ -123,12 +122,14 @@ account token), Service, PodDisruptionBudget, and optional HTTPRoute, Ingress, N
 Settings go in `config` (the variables from `apps/bff/.env.example`). The chart never takes `SESSION_KEYS`
 itself: point `sessionKeys.secretName` at an existing Secret, or enable `sessionKeys.externalSecret`.
 
-Each `v*` tag releases the chart to `oci://ghcr.io/rackerlabs/charts/nodedash` at the same version as the image,
+Each release publishes the chart to `oci://ghcr.io/rackerlabs/charts/nodedash` at the same version as the image,
 pinned to that image's digest:
 
 ```bash
 helm install nodedash oci://ghcr.io/rackerlabs/charts/nodedash --version 0.1.0 -f my-values.yaml
 ```
+
+To try a branch before releasing it, publish a [preview](docs/releasing.md#testing-a-branch-on-a-deployment).
 
 ### Branding
 
