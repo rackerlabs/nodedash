@@ -18,7 +18,7 @@ region's Ironic, found in the Keystone service catalog, with the user's own toke
 | `packages/mock` | In-memory fake Keystone/Ironic backend and fixtures, used by mock mode and tests |
 | `e2e` | Playwright tests, run against the mock backend |
 | `charts/nodedash` | Helm chart, released with the image |
-| `docs/ironic-api-gaps.md` | Ironic endpoints the UI needs that upstream does not have yet |
+| `docs` | Operator and design docs, linked from the README; `ironic-api-gaps.md` tracks missing upstream endpoints |
 
 ## Commands
 
@@ -87,6 +87,5 @@ Run `npm run typecheck`, `npm test` and `npm run test:e2e` before calling a chan
 
 ## Releases
 
-Pushing a `v*` tag runs CI to build and push the image to `ghcr.io/rackerlabs/nodedash` and to release the Helm chart at
-the same version, pinned to that image's digest, to `oci://ghcr.io/rackerlabs/charts`. Pull requests build both but
-publish nothing.
+Tags are permanent (the repository uses immutable releases), so never push one unless asked. To try a branch on a
+deployment, run a preview build instead. See `docs/releasing.md`.
