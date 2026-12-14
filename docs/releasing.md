@@ -1,15 +1,23 @@
 # Releasing
 
 CI (`.github/workflows/ci.yml`) tests every pull request and builds its image and chart, but publishes nothing. It
-publishes in three cases:
+publishes in these cases:
 
-| Trigger | Image (`ghcr.io/rackerlabs/nodedash`) | Chart | GitHub Release |
+| Trigger | Image (GHCR unless stated) | Chart | GitHub Release |
 | --- | --- | --- | --- |
 | Push to `main` | `main`, `sha-<commit>` | none | none |
 | Preview, run by hand | `sha-<commit>` | `0.0.0-dev.<run>.g<sha>` at `oci://ghcr.io/rackerlabs/charts-dev/nodedash` | none |
-| `v*` tag | `<version>`, `sha-<commit>` | `<version>` at `oci://ghcr.io/rackerlabs/charts/nodedash` | yes |
+| Stable `v*` tag | `<version>`, `sha-<commit>` | `<version>` at `oci://ghcr.io/rackerlabs/charts/nodedash` | yes |
+| Prerelease `v*` tag containing `-` | `<version>`, `sha-<commit>` at `harbor.core.ord.pvceng.rax.io/undercloud/nodedash` | `<version>` at `oci://harbor.core.ord.pvceng.rax.io/undercloud/charts/nodedash` | prerelease |
 
 Every chart CI publishes is pinned to the digest of the image built in the same run.
+
+Prereleases publish their image and chart only to Harbor. The `undercloud` project must exist and allow the CI
+robot account to pull and push repositories. Set its username and secret in the repository's `HARBOR_REGISTRY_USER` and
+`HARBOR_REGISTRY_PASS` Actions secrets. Prerelease publishing uses `rax-internal-access-ubuntu-latest`, which must be
+available to this repository and able to reach Harbor. Other builds use `ubuntu-latest`. GitHub Release notes point to
+the Harbor image digest and chart. Private projects also require Helm registry credentials for chart pulls and
+`imagePullSecrets` for Kubernetes image pulls.
 
 ## Testing a branch on a deployment
 

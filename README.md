@@ -112,7 +112,8 @@ build stages carry npm and the dev toolchain; the runtime stage is distroless (n
 and runs as uid 65532 with a read-only root filesystem. Configure it with the same environment variables as
 `apps/bff/.env.example`; `HOST`, `PORT` and `STATIC_DIR` are already set.
 
-CI pushes it to `ghcr.io/rackerlabs/nodedash` with build provenance; see [releasing](docs/releasing.md).
+CI pushes it to `ghcr.io/rackerlabs/nodedash` with build provenance; prerelease tags publish to Harbor instead.
+See [releasing](docs/releasing.md).
 Deployments should pin the digest.
 
 ### Helm chart
@@ -122,7 +123,7 @@ account token), Service, PodDisruptionBudget, and optional HTTPRoute, Ingress, N
 Settings go in `config` (the variables from `apps/bff/.env.example`). The chart never takes `SESSION_KEYS`
 itself: point `sessionKeys.secretName` at an existing Secret, or enable `sessionKeys.externalSecret`.
 
-Each release publishes the chart to `oci://ghcr.io/rackerlabs/charts/nodedash` at the same version as the image,
+Each stable release publishes the chart to `oci://ghcr.io/rackerlabs/charts/nodedash` at the same version as the image,
 pinned to that image's digest:
 
 ```bash

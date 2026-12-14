@@ -63,9 +63,13 @@ jobs:
 
   image:
     needs: [test, chart]
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+          contains(github.ref_name, '-') && 'rax-internal-access-ubuntu-latest' || 'ubuntu-latest' }}
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      image: ${{ steps.registry.outputs.image }}
+      chart: ${{ steps.registry.outputs.chart }}
     permissions:
       contents: read
       # Push to GHCR and attach build provenance, only off main, a release tag
@@ -76,8 +80,22 @@ jobs:
       artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
-      # GHCR names must be lowercase; owner names often are not.
-      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Select the registry
+        id: registry
+        run: |
+          registry=ghcr.io
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          chart="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v*-* ]]; then
+            registry=harbor.core.ord.pvceng.rax.io
+            image="${registry}/undercloud/nodedash"
+            chart="oci://${registry}/undercloud/charts"
+          fi
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "chart=$chart/nodedash" >> "$GITHUB_OUTPUT"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "CHART=$chart" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/metadata-action@v6
@@ -91,9 +109,9 @@ jobs:
       - uses: docker/login-action@v4
         if: github.event_name != 'pull_request'
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          registry: ${{ steps.registry.outputs.registry }}
+          username: ${{ steps.registry.outputs.registry == 'ghcr.io' && github.actor || secrets.HARBOR_REGISTRY_USER }}
+          password: ${{ steps.registry.outputs.registry == 'ghcr.io' && secrets.GITHUB_TOKEN || secrets.HARBOR_REGISTRY_PASS }}
       - uses: docker/build-push-action@v7
         id: build
         with:
@@ -120,7 +138,9 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY: ${{ steps.registry.outputs.registry }}
+          REGISTRY_USER: ${{ steps.registry.outputs.registry == 'ghcr.io' && github.actor || secrets.HARBOR_REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ steps.registry.outputs.registry == 'ghcr.io' && secrets.GITHUB_TOKEN || secrets.HARBOR_REGISTRY_PASS }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           sed -i \
@@ -128,8 +148,8 @@ jobs:
             -e "s#^  digest: .*#  digest: \"${DIGEST}\"#" \
             charts/nodedash/values.yaml
           helm package charts/nodedash --version "$version" --app-version "$version" --destination chart-dist
-          echo "$REGISTRY_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          helm push "chart-dist/nodedash-${version}.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          echo "$REGISTRY_TOKEN" | helm registry login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+          helm push "chart-dist/nodedash-${version}.tgz" "$CHART"
       # Previews go to a separate chart repository, so they never mix with
       # releases and can be deleted freely. The "g" keeps a short SHA that starts
       # with a digit a valid semver identifier.
@@ -167,12 +187,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIGEST: ${{ needs.image.outputs.digest }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          CHART: ${{ needs.image.outputs.chart }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          chart="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts/nodedash"
           cat > notes.md <<EOF
-          Image: \`${image}@${DIGEST}\`
-          Chart: \`${chart}\` version \`${GITHUB_REF_NAME#v}\`
+          Image: \`${IMAGE}@${DIGEST}\`
+          Chart: \`${CHART}\` version \`${GITHUB_REF_NAME#v}\`
           EOF
           args=()
           # A hyphen in the tag marks a semver pre-release, such as v0.2.0-rc1.
