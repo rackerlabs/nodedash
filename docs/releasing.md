@@ -14,7 +14,7 @@ Every chart CI publishes is pinned to the digest of the image built in the same 
 
 Prereleases publish their image and chart only to Harbor. The `undercloud` project must exist and allow the CI
 robot account to pull and push repositories. Set its username and secret in the repository's `HARBOR_REGISTRY_USER` and
-`REGISTRY_PASS` Actions secrets. Prerelease publishing uses `rax-internal-access-ubuntu-latest`, which must be
+`HARBOR_REGISTRY_PASS` Actions secrets. Prerelease publishing uses `rax-internal-access-ubuntu-latest`, which must be
 available to this repository and able to reach Harbor. Other builds use `ubuntu-latest`. GitHub Release notes point to
 the Harbor image digest and chart. Private projects also require Helm registry credentials for chart pulls and
 `imagePullSecrets` for Kubernetes image pulls.

@@ -111,7 +111,7 @@ jobs:
         with:
           registry: ${{ steps.registry.outputs.registry }}
           username: ${{ steps.registry.outputs.registry == 'ghcr.io' && github.actor || secrets.HARBOR_REGISTRY_USER }}
-          password: ${{ steps.registry.outputs.registry == 'ghcr.io' && secrets.GITHUB_TOKEN || secrets.REGISTRY_PASS }}
+          password: ${{ steps.registry.outputs.registry == 'ghcr.io' && secrets.GITHUB_TOKEN || secrets.HARBOR_REGISTRY_PASS }}
       - uses: docker/build-push-action@v7
         id: build
         with:
@@ -140,7 +140,7 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
           REGISTRY: ${{ steps.registry.outputs.registry }}
           REGISTRY_USER: ${{ steps.registry.outputs.registry == 'ghcr.io' && github.actor || secrets.HARBOR_REGISTRY_USER }}
-          REGISTRY_TOKEN: ${{ steps.registry.outputs.registry == 'ghcr.io' && secrets.GITHUB_TOKEN || secrets.REGISTRY_PASS }}
+          REGISTRY_TOKEN: ${{ steps.registry.outputs.registry == 'ghcr.io' && secrets.GITHUB_TOKEN || secrets.HARBOR_REGISTRY_PASS }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           sed -i \
