@@ -35,6 +35,7 @@ import {
   ScopeOptionsSchema,
   SessionSchema,
   SupportAssistEulaSchema,
+  SupportAssistTrustSchema,
   SupportAssistArchivesSchema,
   SupportAssistStartSchema,
   SupportAssistJobSchema,
@@ -161,6 +162,15 @@ export const api = {
 
   runRunbook: (region: string, uuid: string, runbook: string) =>
     request(`/nodes/${enc(region)}/${uuid}/service`, { method: 'PUT', body: { runbook } }),
+
+  cleanRunbook: (region: string, uuid: string, runbook: string) =>
+    request(`/nodes/${enc(region)}/${uuid}/clean`, { method: 'PUT', body: { runbook } }),
+
+  supportAssistTrust: (region: string, uuid: string, signal?: AbortSignal) =>
+    request(`/nodes/${enc(region)}/${uuid}/support-assist/trust`, {
+      schema: SupportAssistTrustSchema,
+      signal,
+    }),
 
   history: (region: string, uuid: string, limit = 200) =>
     request(`/nodes/${enc(region)}/${uuid}/history`, { schema: NodeHistoryListSchema, query: { limit } }),

@@ -40,10 +40,13 @@ export function NodeSupportAssistPage() {
   const [params, setParams] = useSearchParams();
   const taskMonitor = params.get('task_monitor') ?? '';
   const validTask = SupportAssistTaskSchema.safeParse({ task_monitor: taskMonitor }).success;
-  const { eula, acceptEula, job, start, archives, archiveStatus } = useSupportAssist(row.uuid, {
-    enabled: capability.supported,
-    taskMonitor: validTask ? taskMonitor : '',
-  });
+  const { trust, eula, acceptEula, job, start, archives, archiveStatus, preparation } = useSupportAssist(
+    row.uuid,
+    {
+      enabled: capability.supported,
+      taskMonitor: validTask ? taskMonitor : '',
+    },
+  );
   const [dialogOpen, setDialogOpen] = useState(false);
 
   function track(task_monitor: string) {
@@ -81,13 +84,14 @@ export function NodeSupportAssistPage() {
       <Empty
         icon={<LifeBuoy />}
         title="This node cannot collect a SupportAssist bundle"
-        description="The node’s driver does not expose the required SupportAssist methods."
+        description="The node’s driver does not expose the required SupportAssist methods, including outbound HTTPS trust discovery."
       />
     );
 
   // Start stays disabled while a job is unverified (poll error, unknown handle, still running),
   // so a failed poll cannot look like a finished job.
   const canStart =
+    trust.isSuccess &&
     (eula.data?.accepted === true ||
       (eula.data?.accepted === false && eula.data.auto_accept === true && capability.canAcceptEula)) &&
     !eula.isError &&
@@ -100,13 +104,26 @@ export function NodeSupportAssistPage() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <p className="max-w-2xl text-sm text-muted-foreground">
           Collect hardware diagnostics using Ironic’s configured SupportAssist share. The collection runs on
-          iDRAC; closing this page will not stop it.
+          iDRAC; closing this page will not stop it. Keep this page open while HTTPS trust is prepared before
+          collection.
         </p>
         <Button size="sm" disabled={!canStart} onClick={() => setDialogOpen(true)}>
           <Play />
           Collect bundle
         </Button>
       </div>
+      {preparation && (
+        <p role="status" className="text-sm text-muted-foreground">
+          {preparation}
+        </p>
+      )}
+      {trust.isError && (
+        <ErrorPanel
+          title="Collection requires HTTPS trust preparation"
+          error={trust.error}
+          onRetry={() => void trust.refetch()}
+        />
+      )}
       <EulaCard eula={eula} acceptEula={acceptEula} canAccept={capability.canAcceptEula} uuid={row.uuid} />
       {taskMonitor ? (
         <JobCard
@@ -124,6 +141,7 @@ export function NodeSupportAssistPage() {
         onOpenChange={setDialogOpen}
         canStart={canStart}
         start={start}
+        preparation={preparation}
         onStarted={track}
       />
     </div>

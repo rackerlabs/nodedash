@@ -18,6 +18,7 @@ import { describe, expect, it } from 'vitest';
 import type { IronicNode } from './ironic.ts';
 import {
   canRunServiceSteps,
+  canRunCleanSteps,
   isTransientProvisionState,
   provisionTone,
   requiresTypedConfirmation,
@@ -132,6 +133,20 @@ describe('canRunServiceSteps', () => {
     const result = canRunServiceSteps({ provisionState: 'active', maintenance: true });
     expect(result.allowed).toBe(false);
     expect(result.reason).toContain('maintenance');
+  });
+});
+
+describe('canRunCleanSteps', () => {
+  const node = { provisionState: 'manageable', targetProvisionState: null, maintenance: false };
+  it('allows manual cleaning only on idle manageable nodes outside maintenance', () => {
+    expect(canRunCleanSteps(node).allowed).toBe(true);
+    for (const changed of [
+      { provisionState: 'active' },
+      { targetProvisionState: 'available' },
+      { maintenance: true },
+    ]) {
+      expect(canRunCleanSteps({ ...node, ...changed }).allowed).toBe(false);
+    }
   });
 });
 

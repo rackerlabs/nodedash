@@ -382,11 +382,13 @@ export function StartDialog({
   canStart,
   start,
   onStarted,
+  preparation,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   canStart: boolean;
   start: Assist['start'];
+  preparation: string;
   onStarted: (taskMonitor: string) => void;
 }) {
   return (
@@ -399,9 +401,14 @@ export function StartDialog({
             sensitive information. The node is not rebooted.
           </DialogDescription>
         </DialogHeader>
+        {preparation && (
+          <p role="status" className="text-sm text-muted-foreground">
+            {preparation}
+          </p>
+        )}
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
+            {start.isPending ? 'Close dialog' : 'Cancel'}
           </Button>
           <Button
             disabled={!canStart}
@@ -412,10 +419,12 @@ export function StartDialog({
                   if (task.task_monitor) onStarted(task.task_monitor);
                   else toast.warning('Collection started, but Ironic returned no job handle to poll.');
                 },
-                onError: (error) =>
+                onError: (error) => {
+                  if (error instanceof DOMException && error.name === 'AbortError') return;
                   toast.error('Could not start the collection', {
                     description: errorMessage(assistError(error)),
-                  }),
+                  });
+                },
               })
             }
           >

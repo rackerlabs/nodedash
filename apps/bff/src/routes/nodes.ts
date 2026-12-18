@@ -16,6 +16,10 @@ limitations under the License.
 
 import {
   buildExtraPatch,
+  canRunCleanSteps,
+  toNodeRow,
+  checkSupportAssistCleanRequest,
+  SUPPORT_ASSIST_TRUST_RUNBOOK,
   POWER_TARGETS,
   type IronicNode,
   type LocateResult,
@@ -24,7 +28,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import { audit } from '../audit.ts';
 import type { Config } from '../config.ts';
-import { badRequest, unsupported } from '../errors.ts';
+import { badRequest, fromUpstream, unsupported, HttpError } from '../errors.ts';
 import type { IronicClient } from '../ironic.ts';
 import type { KeystoneClient } from '../keystone.ts';
 import { locateNode } from '../locate.ts';
@@ -253,37 +257,70 @@ export function registerNodeRoutes(
     return ironic.json(target, '/v1/runbooks', { query: { detail: 'true' } });
   });
 
-  app.put<{ Params: NodeParams; Body: { runbook?: string } }>(
-    '/api/nodes/:region/:uuid/service',
-    async (request, reply) => {
-      const runbook = request.body?.runbook?.trim();
-      if (!runbook) throw badRequest('A runbook name or uuid is required.');
+  for (const action of ['service', 'clean'] as const) {
+    app.put<{ Params: NodeParams; Body: { runbook?: string } }>(
+      `/api/nodes/:region/:uuid/${action}`,
+      async (request, reply) => {
+        const runbook = request.body?.runbook?.trim();
+        if (!runbook) throw badRequest('A runbook name or uuid is required.');
 
-      const target = await ironicTarget(keystone, request);
-      const { capabilities } = await ironic.capabilities(target.endpoint);
-      if (!capabilities.runbooks || !capabilities.serviceSteps) {
-        throw unsupported('This Ironic API is too old to run runbooks through service steps.');
-      }
+        const target = await ironicTarget(keystone, request);
+        const { capabilities } = await ironic.capabilities(target.endpoint);
+        if (!capabilities.runbooks || (action === 'service' && !capabilities.serviceSteps)) {
+          throw unsupported(
+            action === 'service'
+              ? 'This Ironic API is too old to run runbooks through service steps.'
+              : 'This Ironic API is too old to run cleaning runbooks.',
+          );
+        }
+        // Cleaning is only for trust preparation, so submit the runbook that was just checked.
+        let submitted = runbook;
+        if (action === 'clean') {
+          const node = await ironic.json<IronicNode>(target, nodePath(request.params.uuid));
+          const check = checkSupportAssistCleanRequest({
+            driver: node.driver,
+            runbookRef: runbook,
+            trustRunbook: await ironic.json(target, `/v1/runbooks/${SUPPORT_ASSIST_TRUST_RUNBOOK}`),
+          });
+          if (!check.ok) throw fromUpstream(check.status, check.message);
+          const eligibility = canRunCleanSteps(toNodeRow(node));
+          if (!eligibility.allowed)
+            throw new HttpError(409, 'conflict', eligibility.reason ?? 'Node cannot be cleaned.');
+          submitted = check.runbookUuid;
+        }
 
-      audit(request, {
-        action: 'node.service.runbook',
-        nodeUuid: request.params.uuid,
-        outcome: 'requested',
-        detail: { runbook },
-      });
-      await ironic.json(target, nodePath(request.params.uuid, '/states/provision'), {
-        method: 'PUT',
-        body: { target: 'service', runbook },
-      });
-      audit(request, {
-        action: 'node.service.runbook',
-        nodeUuid: request.params.uuid,
-        outcome: 'succeeded',
-        detail: { runbook },
-      });
-      return reply.code(204).send();
-    },
-  );
+        // Record what Ironic was asked to run as well as what the user named.
+        const detail = { runbook, submitted };
+        audit(request, {
+          action: `node.${action}.runbook`,
+          nodeUuid: request.params.uuid,
+          outcome: 'requested',
+          detail,
+        });
+        try {
+          await ironic.json(target, nodePath(request.params.uuid, '/states/provision'), {
+            method: 'PUT',
+            body: { target: action, runbook: submitted },
+          });
+        } catch (error) {
+          audit(request, {
+            action: `node.${action}.runbook`,
+            nodeUuid: request.params.uuid,
+            outcome: 'failed',
+            detail,
+          });
+          throw error;
+        }
+        audit(request, {
+          action: `node.${action}.runbook`,
+          nodeUuid: request.params.uuid,
+          outcome: 'succeeded',
+          detail,
+        });
+        return reply.code(204).send();
+      },
+    );
+  }
 
   app.get<{ Params: NodeParams }>('/api/nodes/:region/:uuid/console', async (request) => {
     const target = await ironicTarget(keystone, request);

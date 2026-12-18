@@ -147,8 +147,7 @@ export function isTransientProvisionState(state: string | null | undefined): boo
 }
 
 /**
- * Runbooks can only be applied through the `service` verb, which Ironic accepts
- * only on an already-deployed node.
+ * Ironic accepts service steps only on an already-deployed node.
  */
 export function canRunServiceSteps(node: Pick<NodeRow, 'provisionState' | 'maintenance'>): {
   allowed: boolean;
@@ -164,6 +163,27 @@ export function canRunServiceSteps(node: Pick<NodeRow, 'provisionState' | 'maint
     return {
       allowed: false,
       reason: 'Ironic will not accept provisioning actions while the node is in maintenance.',
+    };
+  }
+  return { allowed: true };
+}
+
+export function canRunCleanSteps(
+  node: Pick<NodeRow, 'provisionState' | 'maintenance' | 'targetProvisionState'>,
+): {
+  allowed: boolean;
+  reason?: string;
+} {
+  if (node.provisionState !== 'manageable') {
+    return {
+      allowed: false,
+      reason: `Cleaning requires a manageable node (currently ${node.provisionState ?? 'unknown'}).`,
+    };
+  }
+  if (node.maintenance || node.targetProvisionState) {
+    return {
+      allowed: false,
+      reason: 'Wait for the node operation to finish and resolve maintenance before cleaning.',
     };
   }
   return { allowed: true };
