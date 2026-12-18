@@ -289,11 +289,13 @@ export function registerNodeRoutes(
           submitted = check.runbookUuid;
         }
 
+        // Record what Ironic was asked to run as well as what the user named.
+        const detail = { runbook, submitted };
         audit(request, {
           action: `node.${action}.runbook`,
           nodeUuid: request.params.uuid,
           outcome: 'requested',
-          detail: { runbook },
+          detail,
         });
         try {
           await ironic.json(target, nodePath(request.params.uuid, '/states/provision'), {
@@ -305,7 +307,7 @@ export function registerNodeRoutes(
             action: `node.${action}.runbook`,
             nodeUuid: request.params.uuid,
             outcome: 'failed',
-            detail: { runbook },
+            detail,
           });
           throw error;
         }
@@ -313,7 +315,7 @@ export function registerNodeRoutes(
           action: `node.${action}.runbook`,
           nodeUuid: request.params.uuid,
           outcome: 'succeeded',
-          detail: { runbook },
+          detail,
         });
         return reply.code(204).send();
       },

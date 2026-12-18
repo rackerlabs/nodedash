@@ -401,8 +401,18 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     });
     expect(response.statusCode).toBe(409);
     expect(vi.mocked(audit).mock.calls.map(([, entry]) => entry)).toEqual([
-      { action: `node.${action}.runbook`, nodeUuid: uuid, outcome: 'requested', detail: { runbook: uuid } },
-      { action: `node.${action}.runbook`, nodeUuid: uuid, outcome: 'failed', detail: { runbook: uuid } },
+      {
+        action: `node.${action}.runbook`,
+        nodeUuid: uuid,
+        outcome: 'requested',
+        detail: { runbook: uuid, submitted: uuid },
+      },
+      {
+        action: `node.${action}.runbook`,
+        nodeUuid: uuid,
+        outcome: 'failed',
+        detail: { runbook: uuid, submitted: uuid },
+      },
     ]);
     expect(calls.filter((call) => call.path.endsWith('/states/provision'))).toHaveLength(1);
   });
@@ -479,6 +489,10 @@ describe('SupportAssist routes with real Ironic HTTP transport', () => {
     expect(calls.find((call) => call.path.endsWith('/states/provision'))?.body).toBe(
       JSON.stringify({ target: 'clean', runbook: uuid }),
     );
+    expect(vi.mocked(audit).mock.calls.map(([, entry]) => entry.detail)).toEqual([
+      { runbook: 'supportassist-client-trust', submitted: uuid },
+      { runbook: 'supportassist-client-trust', submitted: uuid },
+    ]);
   });
   it.each([
     [
