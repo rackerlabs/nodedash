@@ -23,6 +23,7 @@ export async function prepareSupportAssist(
   uuid: string,
   signal: AbortSignal,
   progress: (message: string) => void,
+  onSubmitted?: () => void,
 ): Promise<void> {
   signal.throwIfAborted();
   progress('Checking HTTPS trust…');
@@ -32,6 +33,8 @@ export async function prepareSupportAssist(
   const action = supportAssistTrustAction(node);
   signal.throwIfAborted();
   progress('Running supportassist-client-trust. Keep this page open…');
+  // From here Ironic may own an operation, even if the response below is lost.
+  onSubmitted?.();
   // Never retry a submitted operation: a lost response does not mean Ironic rejected it.
   if (action === 'service') await api.runRunbook(region, uuid, trust.runbook_uuid);
   else await api.cleanRunbook(region, uuid, trust.runbook_uuid);

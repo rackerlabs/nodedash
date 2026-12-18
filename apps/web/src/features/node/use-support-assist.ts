@@ -158,12 +158,15 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
   }, [queryClient, region, uuid, options.enabled, options.taskMonitor, completed, before]);
   const [preparation, setPreparation] = useState('');
   const preparationController = useRef<AbortController | null>(null);
+  // Set once a runbook may have reached Ironic; before that, leaving only cancels the trust check.
+  const preparationSubmitted = useRef(false);
   const navigation = useBlocker(({ currentLocation, nextLocation }) => {
     const controller = preparationController.current;
     if (!controller || controller.signal.aborted || currentLocation.pathname === nextLocation.pathname) {
       return false;
     }
     if (
+      preparationSubmitted.current &&
       !window.confirm(
         'Leave this page? Certificate provisioning already submitted to Ironic will continue, but bundle collection will not start. Stay on this page to collect the bundle automatically.',
       )
@@ -182,8 +185,11 @@ export function useSupportAssist(uuid: string, options: { enabled: boolean; task
     mutationFn: async () => {
       const controller = new AbortController();
       preparationController.current = controller;
+      preparationSubmitted.current = false;
       try {
-        await prepareSupportAssist(region, uuid, controller.signal, setPreparation);
+        await prepareSupportAssist(region, uuid, controller.signal, setPreparation, () => {
+          if (preparationController.current === controller) preparationSubmitted.current = true;
+        });
         controller.signal.throwIfAborted();
         preparationController.current = null;
         setPreparation('Starting collection…');

@@ -45,7 +45,9 @@ afterEach(() => {
 describe('conditional SupportAssist trust preparation', () => {
   it('skips runbooks and node state checks when trust is installed', async () => {
     vi.mocked(api.supportAssistTrust).mockResolvedValue(ready);
-    await prepareSupportAssist('north1', 'node', controller().signal, vi.fn());
+    const submitted = vi.fn();
+    await prepareSupportAssist('north1', 'node', controller().signal, vi.fn(), submitted);
+    expect(submitted).not.toHaveBeenCalled();
     expect(api.node).not.toHaveBeenCalled();
     expect(api.runRunbook).not.toHaveBeenCalled();
     expect(api.cleanRunbook).not.toHaveBeenCalled();
@@ -57,8 +59,13 @@ describe('conditional SupportAssist trust preparation', () => {
   ] as const)('uses the existing runbook for a %s node and verifies it', async (state, method) => {
     vi.mocked(api.supportAssistTrust).mockResolvedValueOnce(missing).mockResolvedValueOnce(ready);
     vi.mocked(api.node).mockResolvedValue(node(state));
-    await prepareSupportAssist('north1', 'node', controller().signal, vi.fn());
+    const submitted = vi.fn();
+    await prepareSupportAssist('north1', 'node', controller().signal, vi.fn(), submitted);
     expect(api[method]).toHaveBeenCalledExactlyOnceWith('north1', 'node', 'trust-runbook');
+    expect(submitted).toHaveBeenCalledOnce();
+    expect(submitted.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(api[method]).mock.invocationCallOrder[0]!,
+    );
     expect(api.supportAssistTrust).toHaveBeenCalledTimes(2);
   });
 
